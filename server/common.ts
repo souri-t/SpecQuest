@@ -2,55 +2,68 @@ import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 
 export const analysisLimit = 48 * 1024;
-export const feedbackTypes = ['Recognized', 'NewAwareness', 'RecognitionMismatch', 'Discomfort'];
-export const statuses = ['Pending', 'Investigating', 'Resolved'];
-export const causes = ['SpecificationError', 'Misunderstanding', 'MissingSpecification', 'Ambiguity', 'ImplementationMismatch', 'QuestionError', 'Other'];
 
 export class Problem extends Error {
-  constructor(status, message) {
+  constructor(readonly status: number, message: string) {
     super(message);
-    this.status = status;
   }
 }
 
-export function requireThat(condition, message, status = 400) {
+export function requireThat(condition: unknown, message: string, status = 400): asserts condition {
   if (!condition) throw new Problem(status, message);
 }
 
-export function cleaned(value, max) {
+export function cleaned(value: unknown, max: number) {
   requireThat(typeof value === 'string' && value.length <= max, `${max}文字以内で入力してください。`);
   return value.trim();
 }
 
-export const missing = (message) => new Problem(404, message);
+export const missing = (message: string) => new Problem(404, message);
 
-export async function run(binary, args, { cwd, env = process.env, input, timeout = 30000, maxBytes = 1024 * 1024 } = {}) {
-  return await new Promise((resolve, reject) => {
+export function fields(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
+
+export function includes<T>(values: readonly T[], value: unknown): value is T {
+  return values.some((item) => item === value);
+}
+
+export interface CommandOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  input?: string | Buffer;
+  timeout?: number;
+  maxBytes?: number;
+}
+
+export async function run(binary: string, args: string[], { cwd, env = process.env, input,
+  timeout = 30000, maxBytes = 1024 * 1024 }: CommandOptions = {}): Promise<Buffer> {
+  return await new Promise<Buffer>((resolve, reject) => {
     const group = process.platform !== 'win32';
     const child = spawn(binary, args, { cwd, env, detached: group, stdio: ['pipe', 'pipe', 'pipe'] });
-    const buffers = [];
+    const buffers: Buffer[] = [];
     let bytes = 0;
     let stderr = '';
-    let failure;
-    const end = (reason) => {
+    let failure: Error | undefined;
+    const end = (reason: string) => {
       failure ??= new Error(reason);
       if (!group) child.kill('SIGKILL');
       else if (child.pid) {
         try {
           process.kill(-child.pid, 'SIGKILL');
         } catch (error) {
-          if (error.code !== 'ESRCH') child.kill('SIGKILL');
+          if (fields(error).code !== 'ESRCH') child.kill('SIGKILL');
         }
       }
     };
     const timer = setTimeout(() => end('timeout'), timeout);
     child.stdin.on('error', () => {});
-    child.stdout.on('data', (chunk) => {
+    child.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length;
       if (bytes > maxBytes) end('output limit');
       else buffers.push(chunk);
     });
-    child.stderr.on('data', (chunk) => {
+    child.stderr.on('data', (chunk: Buffer) => {
       if (stderr.length < 8192) stderr += chunk.toString('utf8').slice(0, 8192 - stderr.length);
     });
     child.on('error', (error) => {

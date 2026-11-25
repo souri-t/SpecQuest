@@ -1,5 +1,6 @@
-import React from 'react';
+import type { ReactNode } from 'react';
 import { Alert, Chip, SvgIcon } from '@mui/material';
+import type { DiscoveryFeedbackType, DiscoveryStatus, EvidenceRef, FeedbackType, FindingKind, ResolutionCause, SourceKind } from '../shared/contracts';
 
 const paths = {
   compass: <><path d="M12 2.5 21.5 12 12 21.5 2.5 12 12 2.5Z" /><path d="m14.9 9.1-1.6 4.2-4.2 1.6 1.6-4.2 4.2-1.6Z" /></>,
@@ -16,9 +17,12 @@ const paths = {
   back: <path d="m14 6-6 6 6 6" />,
   arrow: <path d="M5 12h13m-6-6 6 6-6 6" />,
   layers: <><path d="m12 3 9 5-9 5-9-5 9-5Z" /><path d="m3 12 9 5 9-5M3 16l9 5 9-5" /></>,
+  settings: <><path d="M5 7h14M5 12h14M5 17h14" /><circle cx="9" cy="7" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="10" cy="17" r="2" /></>,
 };
 
-export function Icon({ name, size = 20 }) {
+export type IconName = keyof typeof paths;
+
+export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   return <SvgIcon aria-hidden="true" sx={{ fontSize: size, flexShrink: 0 }} viewBox="0 0 24 24">
     <g fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</g>
   </SvgIcon>;
@@ -29,28 +33,37 @@ export const feedbackOptions = [
   ['NewAwareness', '知らなかったが、納得した', '新しく知った仕様として受け入れた'],
   ['RecognitionMismatch', '認識と異なっている', '別の動作や条件だと思っていた'],
   ['Discomfort', '何か違う気がする', 'まだ理由を言葉にできなくても記録できる'],
-];
-export const statusLabels = { Pending: '未調査', Investigating: '調査中', Resolved: '解消済み' };
+] as const satisfies readonly [FeedbackType, string, string][];
+export const statusLabels: Record<DiscoveryStatus, string> = { Pending: '未調査', Investigating: '調査中', Resolved: '解消済み' };
 export const causeLabels = {
   SpecificationError: '仕様書の誤り', Misunderstanding: '開発者の誤認識', MissingSpecification: '仕様の記載漏れ',
   Ambiguity: '仕様の曖昧さ', ImplementationMismatch: '実装の不整合', QuestionError: '問題生成の誤り', Other: 'その他',
-};
-export const findingLabels = { Documented: '文書上の仕様', Implemented: '実装上の挙動', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足' };
-export const findingTypeLabels = { RecognitionMismatch: '認識差異', Discomfort: '違和感' };
-export const kindLabels = { document: '文書', code: 'コード', config: '設定' };
+} satisfies Record<ResolutionCause, string>;
+export const findingLabels: Record<FindingKind, string> = { Documented: '文書上の仕様', Implemented: '実装上の挙動', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足' };
+export const findingTypeLabels: Record<DiscoveryFeedbackType, string> = { RecognitionMismatch: '認識差異', Discomfort: '違和感' };
+export const kindLabels: Record<SourceKind, string> = { document: '文書', code: 'コード', config: '設定' };
 export const letters = ['A', 'B', 'C', 'D'];
 
-export async function api(path, method = 'GET', body) {
-  const response = await fetch('/api' + path, {
+export async function api<T>(path: string, method: 'GET' | 'POST' | 'PUT' | 'PATCH' = 'GET', body?: object): Promise<T> {
+  const url = new URL('/api' + path, window.location.origin);
+  const project = new URLSearchParams(window.location.search).get('project');
+  if (project && !url.pathname.startsWith('/api/projects')) url.searchParams.set('project', project);
+  const response = await fetch(url, {
     method,
     ...(method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || '処理を完了できませんでした。');
-  return result;
+  return result as T;
 }
 
-export function Heading({ label, title, description, children }) {
+export function errorMessage(problem: unknown) {
+  return problem instanceof Error ? problem.message : '処理を完了できませんでした。';
+}
+
+export function Heading({ label, title, description, children }: {
+  label?: string; title: string; description?: string; children?: ReactNode;
+}) {
   return <header className="page-heading">
     <div>{label && <div className="section-label">{label}</div>}<h1>{title}</h1>
       {description && <p>{description}</p>}</div>
@@ -58,15 +71,15 @@ export function Heading({ label, title, description, children }) {
   </header>;
 }
 
-export function ErrorNotice({ message }) {
+export function ErrorNotice({ message }: { message?: string | null }) {
   return message ? <Alert severity="error" className="error-notice">{message}</Alert> : null;
 }
 
-export function Tone({ children, tone = 'blue' }) {
+export function Tone({ children, tone = 'blue' }: { children: ReactNode; tone?: 'blue' | 'neutral' | 'amber' | 'green' }) {
   return <Chip size="small" label={children} className={'tone tone-' + tone} />;
 }
 
-export function Evidence({ evidence, commit }) {
+export function Evidence({ evidence, commit }: { evidence: EvidenceRef[]; commit?: string | null }) {
   return <div className="evidence-list">
     {evidence.map((ref, i) => <figure className="evidence" key={ref.path + ':' + ref.start + ':' + i}>
       <figcaption><Icon name="source" size={16} /><span>{ref.path}</span>
@@ -78,6 +91,6 @@ export function Evidence({ evidence, commit }) {
   </div>;
 }
 
-export function dateLabel(value) {
+export function dateLabel(value: string) {
   return new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(value));
 }

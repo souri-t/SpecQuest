@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button, CircularProgress, TextField } from '@mui/material';
-import { api, ErrorNotice, Evidence, feedbackOptions, Heading, Icon, letters, Tone } from './ui';
+import { api, ErrorNotice, errorMessage, Evidence, feedbackOptions, Heading, Icon, letters, Tone } from './ui';
+import type { FeedbackType, Navigate, QuestSet, Reflection, Session, SessionReference } from '../shared/contracts';
 
-export function Quest({ sid, go, initial }) {
-  const [session, setSession] = useState(null);
-  const [sets, setSets] = useState(null);
+export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; initial: boolean }) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [sets, setSets] = useState<QuestSet[] | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -12,28 +13,28 @@ export function Quest({ sid, go, initial }) {
     setError('');
     setSession(null);
     if (sid) {
-      api('/sessions/' + sid).then((value) => alive && setSession(value))
-        .catch((problem) => alive && setError(problem.message));
+      api<Session>('/sessions/' + sid).then((value) => alive && setSession(value))
+        .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     } else {
-      api('/sets').then((value) => {
+      api<QuestSet[]>('/sets').then((value) => {
         if (!alive) return;
         if (initial && value.length === 1 && value[0].activeSession) {
           go('/quest?session=' + value[0].activeSession, true);
           return;
         }
         setSets(value);
-      }).catch((problem) => alive && setError(problem.message));
+      }).catch((problem: unknown) => alive && setError(errorMessage(problem)));
     }
     return () => { alive = false; };
   }, [sid, initial, go]);
 
-  async function begin(id) {
+  async function begin(id: string) {
     setBusy(true);
     setError('');
     try {
-      const value = await api('/sets/' + id + '/start', 'POST');
+      const value = await api<SessionReference>('/sets/' + id + '/start', 'POST');
       go('/quest?session=' + value.id);
-    } catch (problem) { setError(problem.message); }
+    } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
 
@@ -51,29 +52,38 @@ export function Quest({ sid, go, initial }) {
     </Heading>
     <ErrorNotice message={error} />
     {!sets && !error && <CircularProgress size={25} aria-label="読み込み中" />}
+    {sets?.length === 0 && <section className="panel empty-state">
+      <span className="tile-icon"><Icon name="quest" size={25} /></span>
+      <h2>このプロジェクトにはまだQuestがありません</h2>
+      <p>リポジトリの資料を解析し、出題する問題を承認すると、ここに表示されます。</p>
+    </section>}
     <div className="quest-list">
       {sets?.map((set) => <article className="panel set-row" key={set.id}>
         <span className="tile-icon"><Icon name="quest" size={24} /></span>
         <div className="set-title"><h2>{set.title}</h2><p>{set.origin.name} <span aria-hidden="true">·</span> {set.count}問
           {set.origin.commit && <> <span aria-hidden="true">·</span> <code>{set.origin.commit.slice(0, 8)}</code></>}</p></div>
-        <Button variant={set.activeSession ? 'contained' : 'outlined'} disabled={busy} onClick={() => begin(set.id)}>
-          {set.activeSession ? '途中から再開' : 'Questを始める'}
-        </Button>
+        <div className="button-row set-actions">
+          {set.completedSession && <Button onClick={() => go('/quest?session=' + set.completedSession)}>前回の振り返り</Button>}
+          <Button variant={set.activeSession ? 'contained' : 'outlined'} disabled={busy} onClick={() => begin(set.id)}>
+            {set.activeSession ? '途中から再開' : 'Questを始める'}
+          </Button>
+        </div>
       </article>)}
     </div>
   </>;
 }
 
-function ActiveQuest({ session, setSession, go }) {
+function ActiveQuest({ session, setSession, go }: { session: Session; setSession: (session: Session) => void; go: Navigate }) {
   const { question, position, selected, total, title, complete, origin } = session;
-  const [choice, setChoice] = useState(null);
-  const [type, setType] = useState('');
+  const [choice, setChoice] = useState<number | null>(null);
+  const [type, setType] = useState<FeedbackType | ''>('');
   const [recognition, setRecognition] = useState('');
-  const [detail, setDetail] = useState('');
+  const [comment, setComment] = useState('');
   const [evidence, setEvidence] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const focus = useRef(null);
+  const focus = useRef<HTMLElement | null>(null);
+  const rememberFocus = (element: HTMLElement | null) => { focus.current = element; };
   const actionTaken = useRef(false);
   const revealed = selected !== null;
   const needsDetail = ['RecognitionMismatch', 'Discomfort'].includes(type);
@@ -82,18 +92,19 @@ function ActiveQuest({ session, setSession, go }) {
     if (actionTaken.current) focus.current?.focus();
   }, [question?.id, revealed, complete]);
 
-  function submit(stage, body) {
+  function submit(stage: 'answer' | 'feedback', body: object) {
+    if (!question) return;
     setBusy(true);
     setError('');
     actionTaken.current = true;
-    return api('/sessions/' + session.id + '/questions/' + question.id + '/' + stage, 'PUT', body)
+    return api<Session>('/sessions/' + session.id + '/questions/' + question.id + '/' + stage, 'PUT', body)
       .then((value) => {
         if (stage === 'feedback') {
-          setChoice(null); setType(''); setRecognition(''); setDetail(''); setEvidence('');
+          setChoice(null); setType(''); setRecognition(''); setComment(''); setEvidence('');
         }
         setSession(value);
       })
-      .catch((problem) => setError(problem.message))
+      .catch((problem: unknown) => setError(errorMessage(problem)))
       .finally(() => setBusy(false));
   }
 
@@ -103,7 +114,7 @@ function ActiveQuest({ session, setSession, go }) {
     </Heading>
     {complete ? <section className="panel completion">
       <span className="tile-icon"><Icon name="check" size={27} /></span>
-      <h2 tabIndex={-1} ref={focus}>{title}の確認が完了しました</h2>
+      <h2 tabIndex={-1} ref={rememberFocus}>{title}の確認が完了しました</h2>
       <p>{total}問の認識を確認し、{session.discoveries}件の発見事項を記録しました。</p>
       <div className="button-row"><Button variant="contained" onClick={() => go('/discoveries')}>Discovery Logを開く</Button>
         <Button variant="outlined" onClick={() => go('/quest')}>Quest一覧に戻る</Button></div>
@@ -119,7 +130,7 @@ function ActiveQuest({ session, setSession, go }) {
         </div>
         {!revealed ? <form onSubmit={(event) => { event.preventDefault(); if (choice !== null && !busy) void submit('answer', { selected: choice }); }}>
           <fieldset>
-            <legend id="question-heading" tabIndex={-1} ref={focus}>{question.prompt}</legend>
+            <legend id="question-heading" tabIndex={-1} ref={rememberFocus}>{question.prompt}</legend>
             <div className="answer-options">
               {question.choices.map((option, index) => <label className={'answer-option' + (choice === index ? ' selected' : '')} key={option}>
                 <input type="radio" name="answer" checked={choice === index} onChange={() => setChoice(index)} disabled={busy} />
@@ -132,7 +143,7 @@ function ActiveQuest({ session, setSession, go }) {
         </form> : <>
           <h2 className="question-title">{question.prompt}</h2>
           <div className="result-block">
-            <h3 tabIndex={-1} ref={focus}>資料に基づく回答</h3>
+            <h3 tabIndex={-1} ref={rememberFocus}>資料に基づく回答</h3>
             <div className="answer-summary"><span>自分の回答</span><strong>{letters[selected]}. {question.choices[selected]}</strong></div>
             <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>
             <p>{question.explanation}</p>
@@ -141,7 +152,7 @@ function ActiveQuest({ session, setSession, go }) {
           <form onSubmit={(event) => {
             event.preventDefault();
             if (type && !busy) void submit('feedback', {
-              type, recognition: needsDetail ? recognition : '', detail: needsDetail ? detail : '', evidence: needsDetail ? evidence : '',
+              type, recognition: needsDetail ? recognition : '', detail: comment, evidence: needsDetail ? evidence : '',
             });
           }}>
             <fieldset>
@@ -153,14 +164,14 @@ function ActiveQuest({ session, setSession, go }) {
                 </label>)}
               </div>
             </fieldset>
-            {needsDetail && <div className="form-stack feedback-fields">
-              <TextField label="自分が認識していた仕様" value={recognition} onChange={(event) => setRecognition(event.target.value)}
-                required={type === 'RecognitionMismatch'} multiline minRows={2} slotProps={{ htmlInput: { maxLength: 2500 } }} />
-              <TextField label="違和感の詳細（任意）" value={detail} onChange={(event) => setDetail(event.target.value)} multiline minRows={2}
+            <div className="form-stack feedback-fields">
+              {needsDetail && <TextField label="自分が認識していた仕様" value={recognition} onChange={(event) => setRecognition(event.target.value)}
+                required={type === 'RecognitionMismatch'} multiline minRows={2} slotProps={{ htmlInput: { maxLength: 2500 } }} />}
+              <TextField label="コメント（任意）" value={comment} onChange={(event) => setComment(event.target.value)} multiline minRows={2}
                 slotProps={{ htmlInput: { maxLength: 2500 } }} />
-              <TextField label="根拠・関連資料（任意）" value={evidence} onChange={(event) => setEvidence(event.target.value)}
-                slotProps={{ htmlInput: { maxLength: 2500 } }} />
-            </div>}
+              {needsDetail && <TextField label="根拠・関連資料（任意）" value={evidence} onChange={(event) => setEvidence(event.target.value)}
+                slotProps={{ htmlInput: { maxLength: 2500 } }} />}
+            </div>
             <ErrorNotice message={error} />
             <div className="quest-actions"><Button type="submit" variant="contained"
               disabled={!type || busy || (type === 'RecognitionMismatch' && !recognition.trim())}>
@@ -184,5 +195,17 @@ function ActiveQuest({ session, setSession, go }) {
         <Button className="aside-link" onClick={() => go('/discoveries')} endIcon={<Icon name="chevron" size={16} />}>Discovery Logを見る</Button>
       </aside>
     </div>}
+    {session.reflections.length > 0 && <Reflections items={session.reflections} />}
   </>;
+}
+
+function Reflections({ items }: { items: Reflection[] }) {
+  return <section className="panel workspace-panel reflections" aria-label="Questの振り返り">
+    <h2>Questの振り返り</h2>
+    {items.map((item) => <article key={item.questionId}>
+      <Tone tone="neutral">{feedbackOptions.find(([value]) => value === item.type)?.[1]}</Tone>
+      <h3>{item.prompt}</h3>
+      <p>{item.comment}</p>
+    </article>)}
+  </section>;
 }

@@ -2,7 +2,11 @@
 !package.json
 !package-lock.json
 !index.html
-!vite.config.js
+!vite.config.ts
+!tsconfig.json
+!tsconfig.node.json
+!shared
+!shared/**
 !web
 !web/**
 !server

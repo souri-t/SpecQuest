@@ -1,0 +1,334 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:https';
+import type { Server } from 'node:net';
+import { readFile, writeFile, mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
+import { makeApp } from '../server/index.js';
+import { run, Problem } from '../server/common.js';
+import { validateAnalysis } from '../server/analysis.js';
+import { Store } from '../server/store.js';
+import { sampleQuestions } from '../server/sample.js';
+import { defaultProjectId } from '../shared/contracts.js';
+import type {
+  Analysis, AnalysisJob, Branches, CommitEntry, Discovery, Preview, Project, QuestSetReference, Repository,
+  SelectedSource, Session, SessionReference, SourceTree,
+} from '../shared/contracts.js';
+
+async function listen(server: Server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return address.port;
+}
+
+function pdf() {
+  const content = 'BT /F1 12 Tf 30 70 Td (PDF evidence) Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ];
+  let body = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = body.length;
+    body += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return String(offset).padStart(10, '0') + ' 00000 n \n';
+  });
+  return body + `xref\n0 6\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${body.length}\n%%EOF\n`;
+}
+
+async function fixture(root: string) {
+  const work = join(root, 'work');
+  const remote = join(root, 'remote');
+  const docx = join(root, 'docx');
+  await Promise.all([mkdir(join(work, 'docs'), { recursive: true }), mkdir(join(work, 'src'), { recursive: true }),
+    mkdir(remote), mkdir(join(docx, 'word'), { recursive: true }).then(() => mkdir(join(docx, '_rels')))]);
+  await Promise.all([
+    writeFile(join(work, 'docs/spec.md'), '# 注文\n発送済みの注文はキャンセルできません。\n'),
+    writeFile(join(work, 'src/cancel.js'), 'export const canCancel = (status) => status === "shipped";\n'),
+    writeFile(join(work, 'docs/guide.pdf'), pdf()),
+    writeFile(join(work, '.env'), 'FIXTURE_ONLY=discard\n'),
+    symlink('../src/cancel.js', join(work, 'docs/linked.md')),
+    writeFile(join(docx, '[Content_Types].xml'),
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+    writeFile(join(docx, '_rels/.rels'),
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+    writeFile(join(docx, 'word/document.xml'),
+      '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Word evidence</w:t></w:r></w:p></w:body></w:document>'),
+  ]);
+  await run('zip', ['-q', '-r', join(work, 'docs/guide.docx'), '.'], { cwd: docx });
+  const git = (args: string[]) => run('git', ['-c', 'user.name=SpecQuest Test', '-c', 'user.email=test@example.invalid', ...args], { cwd: work });
+  await git(['init', '-b', 'main', '--template=']);
+  await git(['add', '.']);
+  await git(['commit', '-m', 'Initial rules']);
+  const commit = (await git(['rev-parse', 'HEAD'])).toString().trim();
+  for (const name of ['public.git', 'private.git']) await git(['clone', '--bare', '.', join(remote, name)]);
+  return { work, remote, git, commit };
+}
+
+async function httpsGit(root: string, remote: string) {
+  const cert = join(root, 'cert.pem');
+  const key = join(root, 'key.pem');
+  await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
+    '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1']);
+  const expected = 'Basic ' + Buffer.from('reader:fixture-read-token').toString('base64');
+  const server = createServer({ cert: await readFile(cert), key: await readFile(key) }, async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'https://localhost');
+      if (url.pathname.startsWith('/private.git/') && req.headers.authorization !== expected) {
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="SpecQuest fixture"' }).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const input = Buffer.concat(chunks);
+      const cgi = await run('git', ['http-backend'], { input, env: {
+        ...process.env, GIT_PROJECT_ROOT: remote, GIT_HTTP_EXPORT_ALL: '1',
+        REQUEST_METHOD: req.method, PATH_INFO: url.pathname, QUERY_STRING: url.search.slice(1),
+        CONTENT_TYPE: req.headers['content-type'] ?? '', CONTENT_LENGTH: String(input.length),
+        HTTP_GIT_PROTOCOL: [req.headers['git-protocol']].flat()[0],
+      } });
+      const delimiter = Buffer.from('\r\n\r\n');
+      const split = cgi.indexOf(delimiter);
+      assert.ok(split >= 0);
+      for (const header of cgi.subarray(0, split).toString().split('\r\n')) {
+        const colon = header.indexOf(':');
+        const name = header.slice(0, colon);
+        const value = header.slice(colon + 1).trim();
+        if (name.toLowerCase() === 'status') res.statusCode = Number(value.split(' ')[0]);
+        else res.setHeader(name, value);
+      }
+      res.end(cgi.subarray(split + delimiter.length));
+    } catch {
+      res.writeHead(500).end();
+    }
+  });
+  const port = await listen(server);
+  return { server, base: `https://127.0.0.1:${port}`, cert };
+}
+
+function makeResult(sources: SelectedSource[]) {
+  const [doc, code] = sources;
+  const document = { sourceId: doc.id, start: 2, end: 2, quote: doc.values[0] };
+  const implementation = { sourceId: code.id, start: 1, end: 1, quote: code.values[0] };
+  return {
+    findings: [
+      { id: 'doc', kind: 'Documented', title: '発送後のキャンセル', detail: '発送後のキャンセルを拒否します。', evidence: [document] },
+      { id: 'diff', kind: 'Discrepancy', title: '資料と実装の差', detail: '発送済みの場合、文書では拒否し、コードでは許可します。', evidence: [document, implementation] },
+    ],
+    questions: [
+      { analysisId: 'doc', prompt: '仕様書上、発送済みの注文はキャンセルできますか？',
+        choices: ['許可する', '拒否する', '返金する', '保留する'], correctIndex: 1, explanation: '仕様書は発送後のキャンセルを拒否します。' },
+    ],
+  };
+}
+
+test('HTTPS Git, document extraction, analysis approval and immutable discovery references', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'specquest-test-'));
+  const previousCert = process.env.SSL_CERT_FILE;
+  t.after(async () => {
+    if (previousCert) process.env.SSL_CERT_FILE = previousCert;
+    else delete process.env.SSL_CERT_FILE;
+    await rm(root, { recursive: true, force: true });
+  });
+  const { work, remote, git, commit } = await fixture(root);
+  const target = await httpsGit(root, remote);
+  t.after(() => target.server.close());
+  process.env.SSL_CERT_FILE = target.cert;
+  let runs = 0;
+  const dataDir = join(root, 'data');
+  const { app, store } = makeApp({ dataDir, generateAnalysis: async (sources) => {
+    runs += 1;
+    if (runs === 1) throw new Problem(429, 'テスト上の利用上限');
+    return validateAnalysis(makeResult(sources), sources);
+  } });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { server.close(); store.db.close(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  async function request<T = unknown>(path: string, method = 'GET', body?: object, expected = 200): Promise<T> {
+    const response = await fetch(origin + '/api' + path, {
+      method, ...(method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+    });
+    const result = await response.json();
+    assert.equal(response.status, expected, JSON.stringify(result));
+    return result as T;
+  }
+  const { id } = await request<Repository>('/repositories', 'POST', { url: target.base + '/public.git' }, 201);
+  await request('/repositories', 'POST', { url: target.base + '/private.git' }, 422);
+  const privateRepo = await request<Repository>('/repositories', 'POST', { url: target.base + '/private.git',
+    username: 'reader', token: 'fixture-read-token' }, 201);
+  assert.ok(!JSON.stringify(await request('/repositories')).includes('fixture-read-token'));
+  await request('/repositories/' + privateRepo.id + '/refresh', 'POST', { username: 'reader', token: 'invalid' }, 422);
+  const path = '/repositories/' + id;
+  assert.deepEqual((await request<Branches>(path + '/branches')).branches, [{ name: 'main', commit }]);
+  assert.equal((await request<CommitEntry[]>(path + '/history?commit=' + commit))[0].commit, commit);
+  const tree = await request<SourceTree>(path + '/tree?commit=' + commit);
+  assert.deepEqual(tree.included.map((item) => item.path), ['docs/guide.docx', 'docs/guide.pdf', 'docs/spec.md', 'src/cancel.js']);
+  assert.deepEqual(tree.omitted.map((item) => item.path), ['.env', 'docs/linked.md']);
+  const selections = [{ path: 'docs/spec.md', start: 2, end: 2 }, { path: 'src/cancel.js', end: 1 },
+    { path: 'docs/guide.pdf' }, { path: 'docs/guide.docx' }];
+  const { sources } = await request<Preview>(path + '/preview', 'POST', { commit, selections });
+  assert.match(sources[2].values[0], /PDF evidence/);
+  assert.equal(sources[2].unit, 'page');
+  assert.match(sources[3].values[0], /Word evidence/);
+  const invalid = makeResult(sources);
+  invalid.findings[0].evidence[0].quote = '存在しない引用';
+  assert.throws(() => validateAnalysis(invalid, sources), /根拠/);
+  await request(path + '/analyses', 'POST', { commit, selections }, 400);
+  const failure = await request<AnalysisJob>(path + '/analyses', 'POST', { commit, selections, confirmed: true }, 202);
+  const failed = await request<Analysis>('/analyses/' + failure.id);
+  assert.equal(failed.state, 'failed');
+  assert.match(failed.error ?? '', /利用上限/);
+  const job = await request<AnalysisJob>('/analyses/' + failure.id + '/retry', 'POST', { confirmed: true }, 202);
+  const analysis = await request<Analysis>('/analyses/' + job.id);
+  assert.equal(analysis.state, 'succeeded');
+  assert.equal(analysis.result?.findings[1].evidence.length, 2);
+  assert.equal((await request<AnalysisJob>(path + '/analyses', 'POST', { commit, selections, confirmed: true }, 202)).id, job.id);
+  assert.equal(runs, 2);
+  const approved = await request<QuestSetReference>('/analyses/' + job.id + '/approve', 'POST', { indexes: [0], title: '注文' });
+  assert.deepEqual(await request('/analyses/' + job.id + '/approve', 'POST', { indexes: [0], title: '注文' }), approved);
+  const session = await request<SessionReference>('/sets/' + approved.setId + '/start', 'POST');
+  const { question } = await request<Session>('/sessions/' + session.id);
+  assert.ok(question);
+  assert.ok(!('correctIndex' in question));
+  const questionUrl = '/sessions/' + session.id + '/questions/' + question.id;
+  await request(questionUrl + '/answer', 'PUT', { selected: 1 });
+  const feedback = { type: 'Discomfort', detail: '仕様と実装の対応を確認したい。' };
+  const completed = await request<Session>(questionUrl + '/feedback', 'PUT', feedback);
+  assert.equal(completed.reflections[0].comment, feedback.detail);
+  await request(questionUrl + '/feedback', 'PUT', feedback);
+
+  await writeFile(join(work, 'docs/spec.md'), '# 注文\n発送後もキャンセルできます。\n');
+  await git(['commit', '-am', 'Update specification']);
+  const updated = (await git(['rev-parse', 'HEAD'])).toString().trim();
+  await git(['push', join(remote, 'public.git'), 'main']);
+  await request(path + '/refresh', 'POST');
+  assert.equal((await request<Branches>(path + '/branches')).branches[0].commit, updated);
+  const items = await request<Discovery[]>('/discoveries');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].origin.commit, commit);
+  assert.equal(items[0].detail, feedback.detail);
+  assert.match(items[0].question.evidence[0].quote, /できません/);
+  const discovery = '/discoveries/' + items[0].id;
+  await request(discovery, 'PATCH', { status: 'Resolved' }, 400);
+  assert.equal((await request<Discovery>(discovery, 'PATCH', { status: 'Resolved', cause: 'ImplementationMismatch',
+    resolutionNote: '実装を仕様に合わせました。' })).status, 'Resolved');
+
+  const reopened = makeApp({ dataDir });
+  try { assert.equal(reopened.store.discoveries(defaultProjectId)[0].status, 'Resolved'); }
+  finally { reopened.store.db.close(); }
+
+  const project = await request<Project>('/projects', 'POST', { name: '注文運用' }, 201);
+  assert.equal(project.repositoryCount, 0);
+  const renamed = await request<Project>('/projects/' + project.id, 'PATCH', { name: '注文管理' });
+  assert.equal(renamed.name, '注文管理');
+  await request('/projects', 'POST', { name: '注文管理' }, 409);
+  const scoped = (route: string) => route + (route.includes('?') ? '&' : '?') + 'project=' + project.id;
+  assert.deepEqual(await request(scoped('/repositories')), []);
+  assert.deepEqual(await request(scoped('/sets')), []);
+  assert.deepEqual(await request(scoped('/discoveries')), []);
+  await request(scoped(path + '/branches'), 'GET', undefined, 404);
+  await request(scoped('/analyses/' + job.id), 'GET', undefined, 404);
+  await request(scoped('/analyses/' + job.id + '/approve'), 'POST', { indexes: [0], title: '別プロジェクト' }, 404);
+  await request(scoped('/sets/' + approved.setId + '/start'), 'POST', {}, 404);
+  await request(scoped('/sessions/' + session.id), 'GET', undefined, 404);
+  await request(scoped(questionUrl + '/feedback'), 'PUT', feedback, 404);
+  await request(scoped(discovery), 'PATCH', { status: 'Investigating' }, 404);
+  const secondRegistration = await request<Repository>(scoped('/repositories'), 'POST', { url: target.base + '/public.git' }, 201);
+  assert.notEqual(secondRegistration.id, id);
+  assert.deepEqual((await request<Repository[]>(scoped('/repositories'))).map(({ id }) => id), [secondRegistration.id]);
+  await request('/repositories/' + secondRegistration.id + '/branches', 'GET', undefined, 404);
+  assert.equal((await request<Branches>(scoped('/repositories/' + secondRegistration.id + '/branches'))).branches[0].commit, updated);
+  assert.equal((await request<Project[]>('/projects')).find(({ id }) => id === project.id)?.repositoryCount, 1);
+});
+
+test('optional comments are retained for all feedback types and can be reopened after completion', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'specquest-test-'));
+  const { store } = makeApp({ dataDir });
+  t.after(async () => { store.db.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const id = 'sample-quest';
+  for (const [index, type] of ['Recognized', 'NewAwareness', 'RecognitionMismatch', 'Discomfort', 'Recognized'].entries()) {
+    const { question } = store.session(id, defaultProjectId);
+    assert.ok(question);
+    const questionId = question.id;
+    store.answer(id, questionId, index % 4, defaultProjectId);
+    if (type === 'RecognitionMismatch') {
+      assert.throws(() => store.recordFeedback(id, questionId, { type, recognition: '  ' }, defaultProjectId), /認識していた仕様/);
+    }
+    store.recordFeedback(id, questionId, {
+      type,
+      recognition: type === 'RecognitionMismatch' ? '異なるルールの認識でした。' : '',
+      detail: index < 4 ? `コメント ${index + 1}` : '',
+    }, defaultProjectId);
+  }
+  const finished = store.session(id, defaultProjectId);
+  assert.equal(finished.complete, true);
+  assert.deepEqual(finished.reflections.map(({ type, comment }) => [type, comment]), [
+    ['Recognized', 'コメント 1'], ['NewAwareness', 'コメント 2'],
+    ['RecognitionMismatch', 'コメント 3'], ['Discomfort', 'コメント 4'],
+  ]);
+  assert.equal(store.sets(defaultProjectId)[0].completedSession, id);
+  assert.equal(store.db.prepare('SELECT count(*) AS count FROM feedback').get()?.count, 5);
+  assert.equal(store.discoveries(defaultProjectId).length, 2);
+});
+
+test('existing SQLite repositories, analyses, sessions and discoveries migrate to the default project', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'specquest-project-migration-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const path = join(dataDir, 'legacy.sqlite');
+  const old = new DatabaseSync(path);
+  const timestamp = '2026-11-26T00:00:00.000Z';
+  old.exec(`
+    CREATE TABLE repositories (id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, defaultBranch TEXT NOT NULL, updatedAt TEXT NOT NULL);
+    CREATE TABLE analyses (id TEXT PRIMARY KEY, repoId TEXT NOT NULL REFERENCES repositories(id), commitSha TEXT NOT NULL,
+      fingerprint TEXT NOT NULL, state TEXT NOT NULL, sources TEXT NOT NULL, result TEXT, error TEXT, createdAt TEXT NOT NULL);
+    CREATE TABLE quest_sets (id TEXT PRIMARY KEY, title TEXT NOT NULL, origin TEXT NOT NULL, questions TEXT NOT NULL,
+      analysisId TEXT UNIQUE REFERENCES analyses(id), createdAt TEXT NOT NULL);
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, setId TEXT NOT NULL REFERENCES quest_sets(id), position INTEGER NOT NULL DEFAULT 0,
+      complete INTEGER NOT NULL DEFAULT 0, startedAt TEXT NOT NULL);
+    CREATE TABLE responses (sessionId TEXT NOT NULL REFERENCES sessions(id), questionId TEXT NOT NULL, selected INTEGER NOT NULL,
+      PRIMARY KEY (sessionId, questionId));
+    CREATE TABLE feedback (sessionId TEXT NOT NULL, questionId TEXT NOT NULL, type TEXT NOT NULL, recognition TEXT NOT NULL,
+      detail TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY (sessionId, questionId),
+      FOREIGN KEY (sessionId, questionId) REFERENCES responses(sessionId, questionId));
+    CREATE TABLE discoveries (id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, questionId TEXT NOT NULL, status TEXT NOT NULL,
+      cause TEXT, resolutionNote TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+      UNIQUE (sessionId, questionId), FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId));
+  `);
+  old.prepare('INSERT INTO repositories VALUES (?, ?, ?, ?)').run('legacy-repo', 'https://example.invalid/team/demo.git', 'main', timestamp);
+  old.prepare('INSERT INTO analyses VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('legacy-analysis', 'legacy-repo', 'legacy-sha',
+    'legacy-fingerprint', 'succeeded', '[]', '{"findings":[],"questions":[]}', null, timestamp);
+  old.prepare('INSERT INTO quest_sets VALUES (?, ?, ?, ?, ?, ?)').run('legacy-set', '既存Quest',
+    '{"kind":"git","name":"team/demo","commit":"legacy-sha","url":"https://example.invalid/team/demo.git","repoId":"legacy-repo"}',
+    JSON.stringify([sampleQuestions[0]]), 'legacy-analysis', timestamp);
+  old.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)').run('legacy-session', 'legacy-set', 1, 1, timestamp);
+  old.prepare('INSERT INTO responses VALUES (?, ?, ?)').run('legacy-session', sampleQuestions[0].id, 1);
+  old.prepare('INSERT INTO feedback VALUES (?, ?, ?, ?, ?, ?)').run('legacy-session', sampleQuestions[0].id, 'Discomfort', '', '既存コメント', '');
+  old.prepare('INSERT INTO discoveries VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('legacy-discovery', 'legacy-session',
+    sampleQuestions[0].id, 'Pending', null, '', timestamp, timestamp);
+  old.close();
+
+  const store = new Store(path);
+  try {
+    assert.equal(store.project(defaultProjectId).repositoryCount, 1);
+    assert.equal(store.repository('legacy-repo', defaultProjectId).defaultBranch, 'main');
+    assert.equal(store.analysis('legacy-analysis', defaultProjectId).setId, 'legacy-set');
+    assert.equal(store.session('legacy-session', defaultProjectId).reflections[0].comment, '既存コメント');
+    assert.equal(store.discoveries(defaultProjectId)[0].id, 'legacy-discovery');
+    const other = store.saveProject({ name: '別のプロジェクト' });
+    assert.deepEqual(store.sets(other.id), []);
+    assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally {
+    store.db.close();
+  }
+});

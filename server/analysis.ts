@@ -1,16 +1,17 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run, Problem, requireThat } from './common.js';
+import { run, Problem, requireThat, fields, includes } from './common.js';
+import { findingKinds } from '../shared/contracts.js';
+import type { AnalysisResult, Finding, SelectedSource } from '../shared/contracts.js';
 
-const shape = (properties) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties });
-const array = (items) => ({ type: 'array', items });
+const shape = <T extends object>(properties: T) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties });
+const array = <T>(items: T) => ({ type: 'array', items });
 const string = { type: 'string' };
 const integer = { type: 'integer' };
-const kinds = ['Documented', 'Implemented', 'Discrepancy', 'Undetermined'];
 const schema = shape({
   findings: array(shape({
-    id: string, kind: { type: 'string', enum: kinds }, title: string, detail: string,
+    id: string, kind: { type: 'string', enum: findingKinds }, title: string, detail: string,
     evidence: array(shape({ sourceId: string, start: integer, end: integer, quote: string })),
   })),
   questions: array(shape({
@@ -18,23 +19,30 @@ const schema = shape({
   })),
 });
 
-function text(value, max) {
-  return typeof value === 'string' && value.trim() && value.length <= max;
+function text(value: unknown, max: number): value is string {
+  return typeof value === 'string' && Boolean(value.trim()) && value.length <= max;
 }
 
-export function validateAnalysis(result, sources) {
-  const check = (valid) => requireThat(valid, '解析結果の根拠または4択の形式を検証できませんでした。資料の範囲を確認して再試行してください。', 422);
-  check(Array.isArray(result?.findings) && result.findings.length <= 10 &&
-    Array.isArray(result?.questions) && result.questions.length <= 5);
+function check(valid: unknown): asserts valid {
+  requireThat(valid, '解析結果の根拠または4択の形式を検証できませんでした。資料の範囲を確認して再試行してください。', 422);
+}
+
+export function validateAnalysis(raw: unknown, sources: SelectedSource[]): AnalysisResult {
+  const result = fields(raw);
+  check(Array.isArray(result.findings) && result.findings.length <= 10 &&
+    Array.isArray(result.questions) && result.questions.length <= 5);
   const byId = new Map(sources.map((source) => [source.id, source]));
-  const findings = new Map();
-  for (const item of result.findings) {
-    check(text(item?.id, 30) && !findings.has(item.id) && kinds.includes(item.kind) &&
+  const findings = new Map<string, Finding>();
+  for (const rawItem of result.findings as unknown[]) {
+    const item = fields(rawItem);
+    check(text(item.id, 30) && !findings.has(item.id) && includes(findingKinds, item.kind) &&
       text(item.title, 180) && text(item.detail, 1500) &&
       Array.isArray(item.evidence) && item.evidence.length > 0 && item.evidence.length <= 4);
-    const evidence = item.evidence.map((ref) => {
-      const source = byId.get(ref?.sourceId);
-      check(source && Number.isInteger(ref.start) && Number.isInteger(ref.end) &&
+    const evidence = (item.evidence as unknown[]).map((rawRef) => {
+      const ref = fields(rawRef);
+      const source = typeof ref.sourceId === 'string' ? byId.get(ref.sourceId) : undefined;
+      check(source && typeof ref.start === 'number' && typeof ref.end === 'number' &&
+        Number.isInteger(ref.start) && Number.isInteger(ref.end) &&
         ref.start >= source.start && ref.end >= ref.start && ref.end <= source.end && text(ref.quote, 1500));
       const excerpt = source.values.slice(ref.start - source.start, ref.end - source.start + 1)
         .join(source.unit === 'page' ? '\f' : '\n');
@@ -50,12 +58,13 @@ export function validateAnalysis(result, sources) {
     findings.set(item.id, { id: item.id, kind: item.kind, title: item.title, detail: item.detail, evidence });
   }
 
-  const questions = result.questions.map((item) => {
-    const finding = findings.get(item?.analysisId);
+  const questions = (result.questions as unknown[]).map((rawItem) => {
+    const item = fields(rawItem);
+    const finding = typeof item.analysisId === 'string' ? findings.get(item.analysisId) : undefined;
     check(finding && ['Documented', 'Implemented'].includes(finding.kind) && text(item.prompt, 500) &&
-      text(item.explanation, 1000) && Number.isInteger(item.correctIndex) && item.correctIndex >= 0 &&
+      text(item.explanation, 1000) && typeof item.correctIndex === 'number' && Number.isInteger(item.correctIndex) && item.correctIndex >= 0 &&
       item.correctIndex < 4 && Array.isArray(item.choices) && item.choices.length === 4 &&
-      item.choices.every((choice) => text(choice, 240)) &&
+      item.choices.every((choice: unknown): choice is string => text(choice, 240)) &&
       new Set(item.choices.map((choice) => choice.trim().normalize('NFKC').toLowerCase())).size === 4);
     return { analysisId: finding.id, prompt: item.prompt.trim(), choices: item.choices.map((choice) => choice.trim()),
       correctIndex: item.correctIndex, explanation: item.explanation.trim(), evidence: finding.evidence };
@@ -73,7 +82,7 @@ Discrepancyは文書と実装が同じ条件で異なる挙動を示す場合に
 evidenceは資料のsourceId、1始まりの元のstartとend、完全一致する短いquoteを含めてください。行は配列から引用し、複数行引用は改行をそのまま使います。PDFはページ内から引用してください。不一致には文書とコードの根拠が必要です。
 questionsは0〜5問。DocumentedまたはImplementedのanalysisIdだけを参照し、文書上か実装上かを問題文で特定してください。正答が資料から一意に決まる問題だけを作り、異なる4つの選択肢と0始まりのcorrectIndex、簡潔なexplanationを付けてください。根拠不足の場合に問題を補作しないでください。`;
 
-export async function generate(sources) {
+export async function generate(sources: SelectedSource[]): Promise<AnalysisResult> {
   const work = await mkdtemp(join(tmpdir(), 'specquest-codex-'));
   const schemaPath = join(work, 'schema.json');
   const output = join(work, 'result.json');
@@ -91,12 +100,13 @@ export async function generate(sources) {
       '--disable', 'unified_exec', '--disable', 'hooks', '--color', 'never',
       '--output-schema', schemaPath, '--output-last-message', output, '-',
     ], { cwd: work, env, input: `${instructions}\n\n${JSON.stringify(data)}`, timeout: 150000, maxBytes: 2 * 1024 * 1024 });
-    const result = JSON.parse(await readFile(output, 'utf8'));
+    const result: unknown = JSON.parse(await readFile(output, 'utf8'));
     return validateAnalysis(result, sources);
   } catch (error) {
     if (error instanceof Problem) throw error;
-    const detail = (error.stderr ?? '').toLowerCase();
-    if (error.code === 'ENOENT') throw new Problem(503, 'Codex CLIが見つかりません。Dockerイメージを確認してください。');
+    const { stderr, code, message } = fields(error);
+    const detail = typeof stderr === 'string' ? stderr.toLowerCase() : '';
+    if (code === 'ENOENT') throw new Problem(503, 'Codex CLIが見つかりません。Dockerイメージを確認してください。');
     if (/usage limit|rate limit|quota|too many requests|\b429\b|out of credits/.test(detail)) {
       throw new Problem(429, 'Codexの利用上限に達しました。時間をおいて再試行してください。');
     }
@@ -106,7 +116,7 @@ export async function generate(sources) {
     if (/model.*(?:not found|not available|not supported|access)|unsupported.*model/.test(detail)) {
       throw new Problem(503, 'このCodexアカウントではGPT-6 Lunaを利用できません。');
     }
-    if (error.message === 'timeout') throw new Problem(504, 'Codexの解析がタイムアウトしました。');
+    if (message === 'timeout') throw new Problem(504, 'Codexの解析がタイムアウトしました。');
     throw new Problem(502, 'Codexが有効な解析結果を返しませんでした。認証状態と接続を確認してください。');
   } finally {
     await rm(work, { recursive: true, force: true });

@@ -3,12 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": {"node": ">=22.13"},
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "build": "vite build",
-    "start": "node server/index.js",
-    "test": "node --test"
+    "typecheck:web": "tsc -p tsconfig.json",
+    "build:server": "tsc -p tsconfig.node.json",
+    "build": "npm run typecheck:web && npm run build:server && vite build",
+    "start": "node build/server/index.js",
+    "test": "npm run build:server && node --test build/test/*.test.js"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",
@@ -20,6 +24,11 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^5.9.3",
     "vite": "^7.1.0"
   }
 }

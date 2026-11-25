@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { Question } from '../shared/contracts.js';
 
 const source = [
   '# 注文管理システム — 運用仕様',
@@ -12,7 +13,7 @@ const source = [
 
 export const sampleSetId = 'order-management';
 export const sampleSessionId = 'sample-quest';
-export const sampleQuestions = [
+export const sampleQuestions: Question[] = [
   {
     topic: 'キャンセル処理',
     prompt: '発送完了後に利用者からキャンセル要求があった場合、システムはどう動作しますか？',

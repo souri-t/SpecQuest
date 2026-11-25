@@ -1,23 +1,31 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import type { FormEvent } from 'react';
 import { Alert, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
   FormControlLabel, MenuItem, TextField } from '@mui/material';
-import { api, dateLabel, ErrorNotice, Evidence, findingLabels, Heading, Icon, kindLabels, letters, Tone } from './ui';
+import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, kindLabels, letters, Tone } from './ui';
+import type {
+  Analysis, AnalysisJob, AnalysisSummary, Branch, Branches, CommitEntry, Navigate, Preview, QuestSetReference,
+  Repository, SessionReference, SourceSelection, SourceTree,
+} from '../shared/contracts';
 
 const limit = 48 * 1024;
-const displayName = (url) => new URL(url).pathname.replace(/\/$/, '').replace(/\.git$/, '').split('/').filter(Boolean).slice(-2).join('/');
+const displayName = (url: string) => new URL(url).pathname.replace(/\/$/, '').replace(/\.git$/, '').split('/').filter(Boolean).slice(-2).join('/');
+type SelectAnalysis = (id: string | null) => void;
+type Range = { start: string; end: string };
 
-export function Repositories({ repoId, analysisId, go }) {
-  const [repos, setRepos] = useState(null);
-  const [dialog, setDialog] = useState(null);
+export function Repositories({ repoId, analysisId, go }: { repoId: string | null; analysisId: string | null; go: Navigate }) {
+  const [repos, setRepos] = useState<Repository[] | null>(null);
+  const [dialog, setDialog] = useState<Repository | 'register' | null>(null);
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const repository = repos?.find((item) => item.id === repoId);
   useEffect(() => {
     let alive = true;
-    api('/repositories').then((items) => alive && setRepos(items)).catch((problem) => alive && setError(problem.message));
+    api<Repository[]>('/repositories').then((items) => alive && setRepos(items))
+      .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
   }, [revision]);
-  const open = (id, analysis, replace = false) => {
+  const open = (id: string, analysis?: string | null, replace = false) => {
     const params = new URLSearchParams();
     if (id) params.set('repo', id);
     if (analysis) params.set('analysis', analysis);
@@ -26,7 +34,7 @@ export function Repositories({ repoId, analysisId, go }) {
 
   return <>
     <Heading label="Git repositories" title="リポジトリ" description="同じコミットの仕様書とソースコードを選び、解析して出題案を作成します。">
-      <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setDialog({})}>リポジトリを登録</Button>
+      <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setDialog('register')}>リポジトリを登録</Button>
     </Heading>
     <ErrorNotice message={error} />
     {!repos && !error && <CircularProgress size={25} aria-label="読み込み中" />}
@@ -34,9 +42,9 @@ export function Repositories({ repoId, analysisId, go }) {
       <span className="tile-icon"><Icon name="git" size={26} /></span>
       <h2>リポジトリを登録すると解析を始められます</h2>
       <p>HTTPSのGit URLを使って、公開・非公開リポジトリのファイルを取得できます。</p>
-      <Button variant="outlined" onClick={() => setDialog({})}>Git URLを登録</Button>
+      <Button variant="outlined" onClick={() => setDialog('register')}>Git URLを登録</Button>
     </section>}
-    {repos?.length > 0 && <div className="repo-layout">
+    {repos && repos.length > 0 && <div className="repo-layout">
       <aside className="panel repo-nav">
         <h2>登録済みリポジトリ</h2>
         <nav aria-label="登録済みリポジトリ">
@@ -51,29 +59,28 @@ export function Repositories({ repoId, analysisId, go }) {
         onRefresh={() => setDialog(repository)} />
         : <section className="panel empty-state"><h2>リポジトリを選択</h2><p>左側の一覧から解析するリポジトリを選びます。</p></section>}
     </div>}
-    {dialog && <RepositoryDialog repo={dialog.id ? dialog : null} onClose={() => setDialog(null)} onSave={(repo) => {
-      setDialog(null); setError(''); setRevision((value) => value + 1); open(repo.id, null, Boolean(dialog.id));
+    {dialog && <RepositoryDialog repo={dialog === 'register' ? null : dialog} onClose={() => setDialog(null)} onSave={(repo) => {
+      setDialog(null); setError(''); setRevision((value) => value + 1); open(repo.id, null, dialog !== 'register');
     }} />}
   </>;
 }
 
-function RepositoryDialog({ repo, onClose, onSave }) {
+function RepositoryDialog({ repo, onClose, onSave }: { repo: Repository | null; onClose: () => void; onSave: (repo: Repository) => void }) {
   const [url, setUrl] = useState(repo?.url ?? '');
   const [username, setUsername] = useState('');
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  async function submit(event) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
     setError('');
-    const isRefresh = Boolean(repo);
     const values = { url, username, token };
     setToken('');
     try {
-      const value = await api(isRefresh ? '/repositories/' + repo.id + '/refresh' : '/repositories', 'POST', values);
+      const value = await api<Repository>(repo ? '/repositories/' + repo.id + '/refresh' : '/repositories', 'POST', values);
       onSave(value);
-    } catch (problem) { setError(problem.message); }
+    } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
 
@@ -98,32 +105,34 @@ function RepositoryDialog({ repo, onClose, onSave }) {
   </Dialog>;
 }
 
-function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }) {
-  const [branches, setBranches] = useState([]);
+function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }: {
+  repo: Repository; analysisId: string | null; selectAnalysis: SelectAnalysis; go: Navigate; onRefresh: () => void;
+}) {
+  const [branches, setBranches] = useState<Branch[]>([]);
   const [branch, setBranch] = useState('');
-  const [history, setHistory] = useState([]);
+  const [history, setHistory] = useState<CommitEntry[]>([]);
   const [commit, setCommit] = useState('');
   const [commitInput, setCommitInput] = useState('');
-  const [tree, setTree] = useState(null);
-  const [analyses, setAnalyses] = useState(null);
+  const [tree, setTree] = useState<SourceTree | null>(null);
+  const [analyses, setAnalyses] = useState<AnalysisSummary[] | null>(null);
   const [error, setError] = useState('');
   const base = '/repositories/' + repo.id;
   const head = branches.find((item) => item.name === branch)?.commit;
 
   useEffect(() => {
     let alive = true;
-    api(base + '/branches').then((value) => {
+    api<Branches>(base + '/branches').then((value) => {
       if (!alive) return;
       setBranches(value.branches); setBranch(value.defaultBranch);
       setCommit(value.branches.find(({ name }) => name === value.defaultBranch)?.commit ?? '');
-    }).catch((problem) => alive && setError(problem.message));
+    }).catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
   }, [base]);
   useEffect(() => {
     let alive = true;
     setHistory([]);
-    if (head) api(base + '/history?commit=' + head).then((items) => alive && setHistory(items))
-      .catch((problem) => alive && setError(problem.message));
+    if (head) api<CommitEntry[]>(base + '/history?commit=' + head).then((items) => alive && setHistory(items))
+      .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
   }, [base, head]);
   useEffect(() => {
@@ -131,15 +140,15 @@ function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }
     setTree(null);
     if (commit) {
       setError('');
-      api(base + '/tree?commit=' + commit).then((value) => alive && setTree(value))
-        .catch((problem) => alive && setError(problem.message));
+      api<SourceTree>(base + '/tree?commit=' + commit).then((value) => alive && setTree(value))
+        .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     }
     return () => { alive = false; };
   }, [base, commit]);
   useEffect(() => {
     let alive = true;
-    if (!analysisId) api(base + '/analyses').then((items) => alive && setAnalyses(items))
-      .catch((problem) => alive && setError(problem.message));
+    if (!analysisId) api<AnalysisSummary[]>(base + '/analyses').then((items) => alive && setAnalyses(items))
+      .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
   }, [base, analysisId]);
 
@@ -178,7 +187,7 @@ function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }
       onBack={() => selectAnalysis(null)} onRetry={selectAnalysis} /> : <>
       {!tree && !error && <CircularProgress size={24} aria-label="ファイル一覧を読み込み中" />}
       {tree && <SourcePicker key={commit} tree={tree} commit={commit} base={base} selectAnalysis={selectAnalysis} />}
-      {analyses?.length > 0 && <section className="panel workspace-panel analysis-history">
+      {analyses && analyses.length > 0 && <section className="panel workspace-panel analysis-history">
         <h2>解析履歴</h2>
         {analyses.map((item) => <button key={item.id} type="button" className="history-row" onClick={() => selectAnalysis(item.id)}>
           <span>{dateLabel(item.createdAt)}</span><code>{item.commit.slice(0, 10)}</code>
@@ -190,17 +199,19 @@ function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }
   </div>;
 }
 
-function SourcePicker({ tree, commit, base, selectAnalysis }) {
+function SourcePicker({ tree, commit, base, selectAnalysis }: {
+  tree: SourceTree; commit: string; base: string; selectAnalysis: SelectAnalysis;
+}) {
   const [query, setQuery] = useState('');
   const [folder, setFolder] = useState('');
-  const [selected, setSelected] = useState(new Map());
+  const [selected, setSelected] = useState(new Map<string, Range>());
   const [page, setPage] = useState(0);
-  const [preview, setPreview] = useState(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const folders = useMemo(() => {
-    const paths = new Set();
+    const paths = new Set<string>();
     for (const { path } of tree.included) {
       const parts = path.split('/');
       for (let i = 1; i < parts.length; i += 1) paths.add(parts.slice(0, i).join('/'));
@@ -208,42 +219,44 @@ function SourcePicker({ tree, commit, base, selectAnalysis }) {
     return [...paths].sort();
   }, [tree]);
   const pageSize = 45;
-  const matchQuery = (path) => path.toLowerCase().includes(query.toLowerCase().trim()) && (!folder || path.startsWith(folder + '/'));
+  const matchQuery = (path: string) => path.toLowerCase().includes(query.toLowerCase().trim()) && (!folder || path.startsWith(folder + '/'));
   const visible = tree.included.filter(({ path }) => matchQuery(path));
   const omitted = tree.omitted.filter(({ path }) => matchQuery(path));
-  const selections = [...selected].map(([path, range]) => ({ path,
+  const selections: SourceSelection[] = [...selected].map(([path, range]) => ({ path,
     start: range.start === '' ? undefined : Number(range.start), end: range.end === '' ? undefined : Number(range.end) }));
 
-  function update(next) {
+  function update(next: Map<string, Range>) {
     if (next.size > 24) {
       setError('解析するファイルは24件までです。対象を絞ってください。');
       return;
     }
     setSelected(next); setPreview(null); setConfirmed(false); setError('');
   }
-  function toggle(path) {
+  function toggle(path: string) {
     const next = new Map(selected);
     if (next.has(path)) next.delete(path);
     else next.set(path, { start: '', end: '' });
     update(next);
   }
-  function range(path, key, value) {
+  function range(path: string, key: keyof Range, value: string) {
     const next = new Map(selected);
-    next.set(path, { ...next.get(path), [key]: value });
+    const current = next.get(path);
+    if (!current) return;
+    next.set(path, { ...current, [key]: value });
     update(next);
   }
   async function loadPreview() {
     setBusy('preview'); setError(''); setPreview(null); setConfirmed(false);
-    try { setPreview(await api(base + '/preview', 'POST', { commit, selections })); }
-    catch (problem) { setError(problem.message); }
+    try { setPreview(await api<Preview>(base + '/preview', 'POST', { commit, selections })); }
+    catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(''); }
   }
   async function analyze() {
     setBusy('analysis'); setError('');
     try {
-      const value = await api(base + '/analyses', 'POST', { commit, selections, confirmed });
+      const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, selections, confirmed });
       selectAnalysis(value.id);
-    } catch (problem) { setError(problem.message); }
+    } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(''); }
   }
 
@@ -318,18 +331,20 @@ function SourcePicker({ tree, commit, base, selectAnalysis }) {
   </>;
 }
 
-function AnalysisReview({ id, repoId, title, go, onBack, onRetry }) {
-  const [analysis, setAnalysis] = useState(null);
-  const [selected, setSelected] = useState([]);
+function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {
+  id: string; repoId: string; title: string; go: Navigate; onBack: () => void; onRetry: SelectAnalysis;
+}) {
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [selected, setSelected] = useState<number[]>([]);
   const [name, setName] = useState(title);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    let timer;
+    let timer: number | undefined;
     let alive = true;
     async function read() {
       try {
-        const value = await api('/analyses/' + id);
+        const value = await api<Analysis>('/analyses/' + id);
         if (!alive) return;
         if (value.repoId !== repoId) {
           setError('この解析は選択中のリポジトリに属していません。');
@@ -337,19 +352,20 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }) {
         }
         setAnalysis(value);
         if (value.state === 'running') timer = window.setTimeout(read, 1300);
-      } catch (problem) { if (alive) setError(problem.message); }
+      } catch (problem) { if (alive) setError(errorMessage(problem)); }
     }
     void read();
     return () => { alive = false; window.clearTimeout(timer); };
   }, [id, repoId]);
 
   async function approve() {
+    if (!analysis) return;
     setBusy(true); setError('');
     try {
-      const result = analysis.setId ? { setId: analysis.setId } : await api('/analyses/' + id + '/approve', 'POST', { indexes: selected, title: name });
-      const session = await api('/sets/' + result.setId + '/start', 'POST');
+      const result = analysis.setId ? { setId: analysis.setId } : await api<QuestSetReference>('/analyses/' + id + '/approve', 'POST', { indexes: selected, title: name });
+      const session = await api<SessionReference>('/sets/' + result.setId + '/start', 'POST');
       go('/quest?session=' + session.id);
-    } catch (problem) { setError(problem.message); }
+    } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
 
@@ -357,9 +373,9 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }) {
     setBusy(true);
     setError('');
     try {
-      const result = await api('/analyses/' + id + '/retry', 'POST', { confirmed: true });
+      const result = await api<AnalysisJob>('/analyses/' + id + '/retry', 'POST', { confirmed: true });
       onRetry(result.id);
-    } catch (problem) { setError(problem.message); }
+    } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
 
@@ -375,6 +391,7 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }) {
     </div>
     <ErrorNotice message={error} />
   </section>;
+  if (!analysis.result) return <ErrorNotice message="解析結果が見つかりません。" />;
   const { findings, questions } = analysis.result;
   return <>
     <section className="panel workspace-panel">

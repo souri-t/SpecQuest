@@ -1,19 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import { Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, TextField } from '@mui/material';
-import { api, causeLabels, dateLabel, ErrorNotice, Evidence, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
+import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
+import type { Discovery, DiscoveryFeedbackType, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
 
-export function Discoveries({ go }) {
-  const [items, setItems] = useState(null);
+export function Discoveries({ go }: { go: Navigate }) {
+  const [items, setItems] = useState<Discovery[] | null>(null);
   const [error, setError] = useState('');
-  const [type, setType] = useState('');
-  const [status, setStatus] = useState('');
-  const [detail, setDetail] = useState(null);
+  const [type, setType] = useState<DiscoveryFeedbackType | ''>('');
+  const [status, setStatus] = useState<DiscoveryStatus | ''>('');
+  const [detail, setDetail] = useState<Discovery | null>(null);
   useEffect(() => {
     let alive = true;
-    api('/discoveries').then((value) => alive && setItems(value)).catch((problem) => alive && setError(problem.message));
+    api<Discovery[]>('/discoveries').then((value) => alive && setItems(value))
+      .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
   }, []);
-  const visible = items?.filter((item) => (!type || item.type === type) && (!status || item.status === status));
+  const visible = (items ?? []).filter((item) => (!type || item.type === type) && (!status || item.status === status));
 
   return <>
     <Heading label="Discovery Log" title="発見事項台帳" description="Questで見つけた認識差異や違和感を確認し、対応を記録します。" />
@@ -21,20 +24,20 @@ export function Discoveries({ go }) {
     {!items && !error && <CircularProgress size={25} aria-label="読み込み中" />}
     {items && <>
       <section className="metric-grid" aria-label="発見事項の件数">
-        {[['認識差異', items.filter((item) => item.type === 'RecognitionMismatch').length, 'git'],
+        {([['認識差異', items.filter((item) => item.type === 'RecognitionMismatch').length, 'git'],
           ['違和感', items.filter((item) => item.type === 'Discomfort').length, 'light'],
-          ['解消済み', items.filter((item) => item.status === 'Resolved').length, 'check']].map(([label, value, icon]) =>
+          ['解消済み', items.filter((item) => item.status === 'Resolved').length, 'check']] as const).map(([label, value, icon]) =>
           <div className="panel metric" key={label}><span className="tile-icon small"><Icon name={icon} size={19} /></span>
             <div><span>{label}</span><strong>{value}<small> 件</small></strong></div></div>)}
       </section>
       <section className="panel workspace-panel">
         <div className="workspace-heading"><div><h2>発見事項</h2><p>{visible.length}件を表示</p></div></div>
         <div className="revision-fields log-filters">
-          <TextField select label="種別" value={type} onChange={(event) => setType(event.target.value)}>
+          <TextField select label="種別" value={type} onChange={(event) => setType(event.target.value as DiscoveryFeedbackType | '')}>
             <MenuItem value="">すべての種別</MenuItem>
             {Object.entries(findingTypeLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>
-          <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value)}>
+          <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus | '')}>
             <MenuItem value="">すべての対応状況</MenuItem>
             {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>
@@ -57,24 +60,24 @@ export function Discoveries({ go }) {
       </section>
     </>}
     {detail && <DiscoveryDialog item={detail} onClose={() => setDetail(null)} onSave={(result) => {
-      setItems((current) => current.map((item) => item.id === result.id ? result : item));
+      setItems((current) => current?.map((item) => item.id === result.id ? result : item) ?? null);
       setDetail(null);
     }} />}
   </>;
 }
 
-function DiscoveryDialog({ item, onClose, onSave }) {
+function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: () => void; onSave: (item: Discovery) => void }) {
   const [status, setStatus] = useState(item.status);
-  const [cause, setCause] = useState(item.cause ?? '');
+  const [cause, setCause] = useState<ResolutionCause | ''>(item.cause ?? '');
   const [note, setNote] = useState(item.resolutionNote ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const question = item.question;
-  async function save(event) {
+  async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true); setError('');
-    try { onSave(await api('/discoveries/' + item.id, 'PATCH', { status, cause, resolutionNote: note })); }
-    catch (problem) { setError(problem.message); }
+    try { onSave(await api<Discovery>('/discoveries/' + item.id, 'PATCH', { status, cause, resolutionNote: note })); }
+    catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
 
@@ -90,15 +93,15 @@ function DiscoveryDialog({ item, onClose, onSave }) {
           <Evidence evidence={question.evidence} commit={item.origin.commit} />
           <dl className="discovery-fields">
             <dt>認識していた仕様</dt><dd>{item.recognition || '入力なし'}</dd>
-            <dt>違和感の詳細</dt><dd>{item.detail || '入力なし'}</dd>
+            <dt>コメント</dt><dd>{item.detail || '入力なし'}</dd>
             <dt>根拠・関連資料</dt><dd>{item.userEvidence || '入力なし'}</dd>
           </dl>
         </div>
         <div className="form-stack">
-          <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value)}>
+          <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus)}>
             {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>
-          <TextField select label="原因" value={cause} onChange={(event) => setCause(event.target.value)} required={status === 'Resolved'}>
+          <TextField select label="原因" value={cause} onChange={(event) => setCause(event.target.value as ResolutionCause | '')} required={status === 'Resolved'}>
             <MenuItem value="">未確定</MenuItem>
             {Object.entries(causeLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>

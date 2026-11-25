@@ -1,0 +1,395 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { requireThat, missing, cleaned, fields, includes } from './common.js';
+import { sampleSetId, sampleSessionId, sampleQuestions } from './sample.js';
+import { feedbackTypes, statuses, causes, defaultProjectId } from '../shared/contracts.js';
+import type {
+  Analysis, AnalysisJob, AnalysisResult, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
+  Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
+} from '../shared/contracts.js';
+
+const now = () => new Date().toISOString();
+const parse = <T>(data: string): T => JSON.parse(data) as T;
+
+interface AnalysisInput {
+  repoId: string;
+  commitSha: string;
+  fingerprint: string;
+  sources: string;
+  state: AnalysisState;
+}
+type AnalysisRow = Omit<Analysis, 'commit' | 'result'> & { commitSha: string; result: string | null };
+type SetRow = Omit<QuestSet, 'origin' | 'count'> & { origin: string; questions: string };
+type SessionRow = { setId: string; title: string; position: number; complete: number; origin: string; questions: string };
+type DiscoveryRow = Omit<Discovery, 'origin' | 'question'> & { origin: string; questions: string };
+type FeedbackRow = { type: FeedbackType; recognition: string; detail: string; evidence: string };
+const repositoryColumns = `(
+  id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id),
+  url TEXT NOT NULL, defaultBranch TEXT NOT NULL, updatedAt TEXT NOT NULL,
+  UNIQUE (projectId, url)
+)`;
+const projectSelect = `SELECT projects.*, (SELECT count(*) FROM repositories
+  WHERE repositories.projectId = projects.id) AS repositoryCount FROM projects`;
+
+export class Store {
+  readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, createdAt TEXT NOT NULL
+      );
+    `);
+    this.db.prepare('INSERT OR IGNORE INTO projects VALUES (?, ?, ?)').run(defaultProjectId, '既定プロジェクト', now());
+    this.migrateProjects();
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS repositories ${repositoryColumns};
+      CREATE TABLE IF NOT EXISTS analyses (
+        id TEXT PRIMARY KEY, repoId TEXT NOT NULL REFERENCES repositories(id), commitSha TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, state TEXT NOT NULL, sources TEXT NOT NULL, result TEXT, error TEXT,
+        createdAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS analyses_source ON analyses(repoId, fingerprint, state);
+      CREATE TABLE IF NOT EXISTS quest_sets (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, origin TEXT NOT NULL, questions TEXT NOT NULL,
+        analysisId TEXT UNIQUE REFERENCES analyses(id), createdAt TEXT NOT NULL,
+        projectId TEXT NOT NULL REFERENCES projects(id)
+      );
+      CREATE INDEX IF NOT EXISTS sets_project ON quest_sets(projectId, createdAt);
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY, setId TEXT NOT NULL REFERENCES quest_sets(id), position INTEGER NOT NULL DEFAULT 0,
+        complete INTEGER NOT NULL DEFAULT 0, startedAt TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS active_session ON sessions(setId) WHERE complete = 0;
+      CREATE TABLE IF NOT EXISTS responses (
+        sessionId TEXT NOT NULL REFERENCES sessions(id), questionId TEXT NOT NULL, selected INTEGER NOT NULL,
+        PRIMARY KEY (sessionId, questionId)
+      );
+      CREATE TABLE IF NOT EXISTS feedback (
+        sessionId TEXT NOT NULL, questionId TEXT NOT NULL, type TEXT NOT NULL,
+        recognition TEXT NOT NULL, detail TEXT NOT NULL, evidence TEXT NOT NULL,
+        PRIMARY KEY (sessionId, questionId),
+        FOREIGN KEY (sessionId, questionId) REFERENCES responses(sessionId, questionId)
+      );
+      CREATE TABLE IF NOT EXISTS discoveries (
+        id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, questionId TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Pending', cause TEXT, resolutionNote TEXT NOT NULL DEFAULT '',
+        createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+        UNIQUE (sessionId, questionId),
+        FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId)
+      );
+    `);
+    this.db.prepare("UPDATE analyses SET state = 'failed', error = ? WHERE state = 'running'")
+      .run('起動し直したため、前回の解析は中断されました。');
+    this.transaction(() => {
+      const seeded = this.db.prepare(`INSERT OR IGNORE INTO quest_sets
+        (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, null, ?, ?)`)
+        .run(sampleSetId, '注文管理システム', JSON.stringify({ kind: 'sample', name: '注文管理サンプル', commit: null }),
+          JSON.stringify(sampleQuestions), now(), defaultProjectId);
+      if (seeded.changes) this.db.prepare('INSERT INTO sessions (id, setId, startedAt) VALUES (?, ?, ?)')
+        .run(sampleSessionId, sampleSetId, now());
+    });
+  }
+
+  private migrateProjects() {
+    const repositories = this.db.prepare('PRAGMA table_info(repositories)').all();
+    const questSets = this.db.prepare('PRAGMA table_info(quest_sets)').all();
+    const legacyRepositories = repositories.length > 0 && !repositories.some(({ name }) => name === 'projectId');
+    const legacySets = questSets.length > 0 && !questSets.some(({ name }) => name === 'projectId');
+    if (!legacyRepositories && !legacySets) return;
+
+    this.db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.transaction(() => {
+        if (legacyRepositories) {
+          this.db.exec(`CREATE TABLE repositories_with_projects ${repositoryColumns};`);
+          this.db.prepare(`INSERT INTO repositories_with_projects (id, projectId, url, defaultBranch, updatedAt)
+            SELECT id, ?, url, defaultBranch, updatedAt FROM repositories`).run(defaultProjectId);
+          this.db.exec('DROP TABLE repositories; ALTER TABLE repositories_with_projects RENAME TO repositories;');
+        }
+        if (legacySets) {
+          this.db.exec(`ALTER TABLE quest_sets ADD COLUMN projectId TEXT NOT NULL DEFAULT '${defaultProjectId}' REFERENCES projects(id);`);
+        }
+        if (this.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Project migration violated foreign keys');
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  projects(): Project[] {
+    return this.db.prepare(`${projectSelect} ORDER BY (projects.id = ?) DESC, projects.name, projects.id`).all(defaultProjectId) as unknown as Project[];
+  }
+
+  project(id: unknown): Project {
+    requireThat(typeof id === 'string', 'プロジェクトの指定が正しくありません。');
+    const row = this.db.prepare(`${projectSelect} WHERE projects.id = ?`).get(id) as Project | undefined;
+    if (!row) throw missing('プロジェクトが見つかりません。');
+    return row;
+  }
+
+  saveProject(rawInput: unknown, id?: string): Project {
+    const name = cleaned(fields(rawInput).name, 80);
+    requireThat(name, 'プロジェクト名を入力してください。');
+    return this.transaction(() => {
+      requireThat(!this.db.prepare('SELECT id FROM projects WHERE name = ? AND id <> ?').get(name, id ?? ''),
+        'そのプロジェクト名はすでに使われています。', 409);
+      if (id) {
+        const result = this.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run(name, id);
+        if (!result.changes) throw missing('プロジェクトが見つかりません。');
+        return this.project(id);
+      }
+      const nextId = randomUUID();
+      this.db.prepare('INSERT INTO projects VALUES (?, ?, ?)').run(nextId, name, now());
+      return this.project(nextId);
+    });
+  }
+
+  repositories(projectId: string): Repository[] {
+    return this.db.prepare('SELECT id, url, defaultBranch, updatedAt FROM repositories WHERE projectId = ? ORDER BY updatedAt DESC')
+      .all(projectId) as unknown as Repository[];
+  }
+
+  repository(id: string, projectId: string): Repository {
+    const row = this.db.prepare('SELECT id, url, defaultBranch, updatedAt FROM repositories WHERE id = ? AND projectId = ?')
+      .get(id, projectId) as Repository | undefined;
+    if (!row) throw missing('リポジトリが見つかりません。');
+    return row;
+  }
+
+  repositoryByUrl(url: string, projectId: string) {
+    return this.db.prepare('SELECT id FROM repositories WHERE projectId = ? AND url = ?').get(projectId, url) as { id: string } | undefined;
+  }
+
+  saveRepository(repo: Pick<Repository, 'id' | 'url'>, defaultBranch: string, projectId: string) {
+    this.db.prepare(`INSERT INTO repositories (id, projectId, url, defaultBranch, updatedAt) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET defaultBranch = excluded.defaultBranch, updatedAt = excluded.updatedAt`)
+      .run(repo.id, projectId, repo.url, defaultBranch, now());
+    return this.repository(repo.id, projectId);
+  }
+
+  findAnalysis(repoId: string, fingerprint: string): AnalysisJob | undefined {
+    return this.db.prepare(`SELECT id, state FROM analyses WHERE repoId = ? AND fingerprint = ?
+      AND state IN ('running', 'succeeded') ORDER BY createdAt DESC LIMIT 1`).get(repoId, fingerprint) as AnalysisJob | undefined;
+  }
+
+  createAnalysis(id: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[]) {
+    this.db.prepare('INSERT INTO analyses VALUES (?, ?, ?, ?, ?, ?, null, null, ?)')
+      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now());
+  }
+
+  finishAnalysis(id: string, result: AnalysisResult | null, error?: string) {
+    this.db.prepare('UPDATE analyses SET state = ?, result = ?, error = ? WHERE id = ?')
+      .run(error ? 'failed' : 'succeeded', result ? JSON.stringify(result) : null, error ?? null, id);
+  }
+
+  listAnalyses(repoId: string): AnalysisSummary[] {
+    return this.db.prepare(`SELECT analyses.id, commitSha as "commit", state, analyses.createdAt,
+      quest_sets.id as setId FROM analyses LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id
+      WHERE repoId = ? ORDER BY analyses.createdAt DESC LIMIT 30`).all(repoId) as unknown as AnalysisSummary[];
+  }
+
+  analysis(id: string, projectId: string): Analysis {
+    const row = this.db.prepare(`SELECT analyses.*, repositories.url, quest_sets.id as setId
+      FROM analyses JOIN repositories ON repositories.id = analyses.repoId
+      LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND repositories.projectId = ?`)
+      .get(id, projectId) as AnalysisRow | undefined;
+    if (!row) throw missing('解析結果が見つかりません。');
+    return { id: row.id, state: row.state, commit: row.commitSha, repoId: row.repoId, url: row.url,
+      createdAt: row.createdAt, result: row.result ? parse<AnalysisResult>(row.result) : null, setId: row.setId, error: row.error };
+  }
+
+  analysisInput(id: string, projectId: string) {
+    const row = this.db.prepare(`SELECT repoId, commitSha, fingerprint, sources, state FROM analyses
+      JOIN repositories ON repositories.id = analyses.repoId WHERE analyses.id = ? AND repositories.projectId = ?`)
+      .get(id, projectId) as AnalysisInput | undefined;
+    if (!row) throw missing('解析結果が見つかりません。');
+    return { ...row, sources: parse<SelectedSource[]>(row.sources) };
+  }
+
+  approve(id: string, rawInput: unknown, projectId: string) {
+    const input = fields(rawInput);
+    const title = cleaned(input.title, 100);
+    const indexes = input.indexes;
+    requireThat(title && Array.isArray(indexes) && indexes.length > 0 && indexes.length <= 5 &&
+      new Set(indexes).size === indexes.length, 'セット名を入力し、出題する問題を選択してください。');
+    return this.transaction(() => {
+      const analysis = this.analysis(id, projectId);
+      if (analysis.setId) return { setId: analysis.setId };
+      const result = analysis.result;
+      requireThat(analysis.state === 'succeeded' && result && indexes.every((index: unknown): index is number =>
+        typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < result.questions.length),
+      '承認できる出題案を選択してください。');
+      const origin: QuestOrigin = { kind: 'git', name: repositoryName(analysis.url), url: analysis.url,
+        commit: analysis.commit, repoId: analysis.repoId };
+      const questions: Question[] = [...indexes].sort((first, second) => first - second).map((index) => {
+        const question = result.questions[index];
+        const topic = result.findings.find((finding) => finding.id === question.analysisId)?.title ?? title;
+        return { ...question, topic, id: randomUUID() };
+      });
+      const setId = randomUUID();
+      this.db.prepare(`INSERT INTO quest_sets
+        (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(setId, title, JSON.stringify(origin), JSON.stringify(questions), id, now(), projectId);
+      return { setId };
+    });
+  }
+
+  sets(projectId: string): QuestSet[] {
+    const rows = this.db.prepare(`SELECT quest_sets.id, title, origin, questions, sessions.id AS activeSession,
+      (SELECT id FROM sessions AS finished WHERE finished.setId = quest_sets.id AND finished.complete = 1
+        ORDER BY finished.startedAt DESC LIMIT 1) AS completedSession
+      FROM quest_sets LEFT JOIN sessions ON sessions.setId = quest_sets.id AND sessions.complete = 0
+      WHERE quest_sets.projectId = ? ORDER BY quest_sets.createdAt DESC`).all(projectId) as unknown as SetRow[];
+    return rows.map(({ id, title, origin, questions, activeSession, completedSession }) =>
+      ({ id, title, origin: parse<QuestOrigin>(origin), count: parse<Question[]>(questions).length, activeSession, completedSession }));
+  }
+
+  start(setId: string, projectId: string): SessionReference {
+    return this.transaction(() => {
+      requireThat(this.db.prepare('SELECT id FROM quest_sets WHERE id = ? AND projectId = ?').get(setId, projectId),
+        'Questが見つかりません。', 404);
+      const current = this.db.prepare('SELECT id FROM sessions WHERE setId = ? AND complete = 0')
+        .get(setId) as SessionReference | undefined;
+      if (current) return current;
+      const id = randomUUID();
+      this.db.prepare('INSERT INTO sessions (id, setId, startedAt) VALUES (?, ?, ?)').run(id, setId, now());
+      return { id };
+    });
+  }
+
+  session(id: string, projectId: string): Session {
+    const { row, questions, origin } = this.sessionData(id, projectId);
+    const question = questions[row.position];
+    const count = this.db.prepare('SELECT COUNT(*) AS total FROM discoveries WHERE sessionId = ?').get(id)?.total;
+    const feedback = this.db.prepare('SELECT questionId, type, detail FROM feedback WHERE sessionId = ? AND detail <> ?')
+      .all(id, '') as unknown as { questionId: string; type: FeedbackType; detail: string }[];
+    const comments = new Map(feedback.map((item) => [item.questionId, item]));
+    const reflections: Reflection[] = questions.flatMap(({ id: questionId, prompt }) => {
+      const item = comments.get(questionId);
+      return item ? [{ questionId, prompt, type: item.type, comment: item.detail }] : [];
+    });
+    const progress = { id, setId: row.setId, title: row.title, origin, position: row.position, total: questions.length,
+      discoveries: Number(count ?? 0), reflections };
+    if (row.complete || !question) return { ...progress, complete: true, question: null, selected: null };
+    const response = this.response(id, question.id);
+    if (response) return { ...progress, complete: false, question, selected: response.selected };
+    const { id: questionId, prompt, choices, topic } = question;
+    return { ...progress, complete: false, question: { id: questionId, prompt, choices, topic }, selected: null };
+  }
+
+  private sessionData(id: string, projectId: string) {
+    const row = this.db.prepare(`SELECT sessions.*, quest_sets.title, quest_sets.origin, quest_sets.questions
+      FROM sessions JOIN quest_sets ON quest_sets.id = sessions.setId WHERE sessions.id = ? AND quest_sets.projectId = ?`)
+      .get(id, projectId) as SessionRow | undefined;
+    if (!row) throw missing('回答セッションが見つかりません。');
+    return { row, origin: parse<QuestOrigin>(row.origin), questions: parse<Question[]>(row.questions) };
+  }
+
+  private response(sessionId: string, questionId: string) {
+    return this.db.prepare('SELECT selected FROM responses WHERE sessionId = ? AND questionId = ?')
+      .get(sessionId, questionId) as { selected: number } | undefined;
+  }
+
+  answer(id: string, questionId: string, selected: unknown, projectId: string) {
+    requireThat(typeof selected === 'number' && Number.isInteger(selected) && selected >= 0 && selected < 4, '回答を1つ選択してください。');
+    return this.transaction(() => {
+      const { row, questions } = this.sessionData(id, projectId);
+      const previous = this.response(id, questionId);
+      if (previous) {
+        requireThat(previous.selected === selected, '回答はすでに確定しています。', 409);
+        return this.session(id, projectId);
+      }
+      requireThat(!row.complete && questions[row.position]?.id === questionId, '現在の問題に回答してください。', 409);
+      this.db.prepare('INSERT INTO responses VALUES (?, ?, ?)').run(id, questionId, selected);
+      return this.session(id, projectId);
+    });
+  }
+
+  recordFeedback(id: string, questionId: string, rawInput: unknown, projectId: string) {
+    const input = fields(rawInput);
+    const type = input.type;
+    requireThat(includes(feedbackTypes, type), '認識の状態を1つ選択してください。');
+    const recognition = cleaned(input.recognition ?? '', 2500);
+    const detail = cleaned(input.detail ?? '', 2500);
+    const evidence = cleaned(input.evidence ?? '', 2500);
+    requireThat(type !== 'RecognitionMismatch' || recognition, '自分が認識していた仕様を入力してください。');
+    return this.transaction(() => {
+      const { row, questions } = this.sessionData(id, projectId);
+      const old = this.db.prepare('SELECT type, recognition, detail, evidence FROM feedback WHERE sessionId = ? AND questionId = ?')
+        .get(id, questionId) as FeedbackRow | undefined;
+      if (old) {
+        requireThat(old.type === type && old.recognition === recognition && old.detail === detail && old.evidence === evidence,
+          '認識の確認はすでに保存されています。', 409);
+        return this.session(id, projectId);
+      }
+      requireThat(!row.complete && questions[row.position]?.id === questionId && this.response(id, questionId),
+        '先に現在の問題に回答してください。', 409);
+      this.db.prepare('INSERT INTO feedback VALUES (?, ?, ?, ?, ?, ?)').run(id, questionId, type, recognition, detail, evidence);
+      if (['RecognitionMismatch', 'Discomfort'].includes(type)) {
+        const timestamp = now();
+        this.db.prepare(`INSERT INTO discoveries (id, sessionId, questionId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)`)
+          .run(randomUUID(), id, questionId, timestamp, timestamp);
+      }
+      const next = row.position + 1;
+      this.db.prepare('UPDATE sessions SET position = ?, complete = ? WHERE id = ?').run(next, Number(next === questions.length), id);
+      return this.session(id, projectId);
+    });
+  }
+
+  discoveries(projectId: string): Discovery[] {
+    const rows = this.discoveryRows().all(projectId) as unknown as DiscoveryRow[];
+    return rows.map(this.formatDiscovery);
+  }
+
+  updateDiscovery(id: string, rawInput: unknown, projectId: string) {
+    const input = fields(rawInput);
+    const status = input.status;
+    const cause = input.cause || null;
+    const note = cleaned(input.resolutionNote ?? '', 2500);
+    requireThat(includes(statuses, status) && (cause === null || includes(causes, cause)), '対応状況と原因を確認してください。');
+    requireThat(status !== 'Resolved' || (cause && note), '解消するには原因と対応メモを入力してください。');
+    const result = this.db.prepare(`UPDATE discoveries SET status = ?, cause = ?, resolutionNote = ?, updatedAt = ?
+      WHERE id = ? AND sessionId IN (SELECT sessions.id FROM sessions JOIN quest_sets ON quest_sets.id = sessions.setId
+        WHERE quest_sets.projectId = ?)`).run(status, cause, note, now(), id, projectId);
+    if (!result.changes) throw missing('発見事項が見つかりません。');
+    const row = this.discoveryRows(id).get(projectId, id) as DiscoveryRow | undefined;
+    if (!row) throw missing('発見事項が見つかりません。');
+    return this.formatDiscovery(row);
+  }
+
+  private discoveryRows(id?: string) {
+    return this.db.prepare(`SELECT discoveries.*, feedback.type, feedback.recognition, feedback.detail,
+      feedback.evidence AS userEvidence, responses.selected, quest_sets.title, quest_sets.origin, quest_sets.questions
+      FROM discoveries JOIN feedback USING (sessionId, questionId) JOIN responses USING(sessionId, questionId)
+      JOIN sessions ON sessions.id = discoveries.sessionId JOIN quest_sets ON quest_sets.id = sessions.setId
+      WHERE quest_sets.projectId = ? ${id ? 'AND discoveries.id = ?' : ''} ORDER BY discoveries.createdAt DESC`);
+  }
+
+  private formatDiscovery({ questions, origin, ...row }: DiscoveryRow): Discovery {
+    const question = parse<Question[]>(questions).find((item) => item.id === row.questionId);
+    if (!question) throw missing('発見事項に対応する問題が見つかりません。');
+    return { ...row, origin: parse<QuestOrigin>(origin), question };
+  }
+}
+
+export function repositoryName(url: string) {
+  const pathname = new URL(url).pathname.replace(/\/$/, '').replace(/\.git$/, '');
+  return pathname.split('/').filter(Boolean).slice(-2).join('/');
+}

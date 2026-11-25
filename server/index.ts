@@ -1,20 +1,28 @@
 import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { mkdirSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
-import { Problem, requireThat, cleaned } from './common.js';
+import { Problem, requireThat, cleaned, fields } from './common.js';
 import { generate } from './analysis.js';
 import { normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources } from './git.js';
+import { defaultProjectId } from '../shared/contracts.js';
+import type { AnalysisJob, AnalysisResult, Repository, SelectedSource } from '../shared/contracts.js';
 
-export function makeApp({ dataDir, generateAnalysis = generate }) {
+interface AppOptions {
+  dataDir: string;
+  generateAnalysis?: (sources: SelectedSource[]) => Promise<AnalysisResult>;
+}
+
+export function makeApp({ dataDir, generateAnalysis = generate }: AppOptions) {
   mkdirSync(dataDir, { recursive: true });
   const gitRoot = join(dataDir, 'git');
   mkdirSync(gitRoot, { recursive: true });
   const store = new Store(join(dataDir, 'specquest.sqlite'));
   const app = express();
-  const refreshes = new Set();
+  const refreshes = new Set<string>();
   let analyzing = false;
 
   app.disable('x-powered-by');
@@ -40,51 +48,69 @@ export function makeApp({ dataDir, generateAnalysis = generate }) {
   }, express.json({ limit: '128kb' }));
 
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
-  app.get('/api/repositories', (_req, res) => res.json(store.repositories()));
+  app.get('/api/projects', (_req, res) => res.json(store.projects()));
+  app.post('/api/projects', (req, res) => res.status(201).json(store.saveProject(req.body)));
+  app.patch('/api/projects/:id', (req, res) => res.json(store.saveProject(req.body, req.params.id)));
 
-  async function sync(repo, body) {
-    const token = cleaned(body?.token ?? '', 2048);
-    const username = cleaned(body?.username ?? '', 160);
+  function projectId(req: Pick<Request, 'query'>) {
+    return store.project(req.query.project ?? defaultProjectId).id;
+  }
+
+  function repositoryFrom(req: Request<{ id: string }>) {
+    return store.repository(req.params.id, projectId(req));
+  }
+
+  app.get('/api/repositories', (req, res) => res.json(store.repositories(projectId(req))));
+
+  async function sync(repo: Pick<Repository, 'id' | 'url'>, rawBody: unknown, activeProject: string) {
+    const body = fields(rawBody);
+    const token = cleaned(body.token ?? '', 2048);
+    const username = cleaned(body.username ?? '', 160);
     requireThat(!(token && !username), 'トークンを使う場合はGitのユーザー名も入力してください。');
     requireThat(!/[\r\n\0]/.test(token + username), '認証情報を確認してください。');
-    requireThat(!refreshes.has(repo.url), '同じリポジトリの取得が進行中です。', 409);
-    refreshes.add(repo.url);
+    requireThat(!refreshes.has(repo.id), '同じリポジトリの取得が進行中です。', 409);
+    refreshes.add(repo.id);
     try {
       const defaultBranch = await refreshRepository(gitRoot, repo, token ? { token, username } : undefined);
-      return store.saveRepository(repo, defaultBranch);
+      return store.saveRepository(repo, defaultBranch, activeProject);
     } finally {
-      refreshes.delete(repo.url);
+      refreshes.delete(repo.id);
     }
   }
 
   app.post('/api/repositories', async (req, res) => {
+    const activeProject = projectId(req);
     const url = normalizeUrl(req.body?.url);
-    const id = createHash('sha256').update(url).digest('hex');
-    res.status(201).json(await sync({ id, url }, req.body));
+    const id = store.repositoryByUrl(url, activeProject)?.id
+      ?? createHash('sha256').update(activeProject).update('\0').update(url).digest('hex');
+    res.status(201).json(await sync({ id, url }, req.body, activeProject));
   });
-  app.post('/api/repositories/:id/refresh', async (req, res) => res.json(await sync(store.repository(req.params.id), req.body)));
+  app.post('/api/repositories/:id/refresh', async (req, res) => {
+    const activeProject = projectId(req);
+    res.json(await sync(store.repository(req.params.id, activeProject), req.body, activeProject));
+  });
   app.get('/api/repositories/:id/branches', async (req, res) => {
-    const repo = store.repository(req.params.id);
+    const repo = repositoryFrom(req);
     res.json({ defaultBranch: repo.defaultBranch, branches: await listBranches(gitRoot, repo.id) });
   });
   app.get('/api/repositories/:id/history', async (req, res) => {
-    const repo = store.repository(req.params.id);
+    const repo = repositoryFrom(req);
     res.json(await listHistory(gitRoot, repo.id, req.query.commit));
   });
   app.get('/api/repositories/:id/tree', async (req, res) => {
-    const repo = store.repository(req.params.id);
+    const repo = repositoryFrom(req);
     const { included, omitted } = await listTree(gitRoot, repo.id, req.query.commit);
     res.json({ included: included.map(({ blob: _blob, ...file }) => file), omitted });
   });
   app.post('/api/repositories/:id/preview', async (req, res) => {
-    const repo = store.repository(req.params.id);
+    const repo = repositoryFrom(req);
     res.json(await selectSources(gitRoot, repo.id, req.body?.commit, req.body?.selections));
   });
   app.get('/api/repositories/:id/analyses', (req, res) => {
-    const repo = store.repository(req.params.id);
+    const repo = repositoryFrom(req);
     res.json(store.listAnalyses(repo.id));
   });
-  function startAnalysis(repoId, commit, fingerprint, sources) {
+  function startAnalysis(repoId: string, commit: string, fingerprint: string, sources: SelectedSource[]): AnalysisJob {
     const existing = store.findAnalysis(repoId, fingerprint);
     if (existing) return existing;
     requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
@@ -96,7 +122,7 @@ export function makeApp({ dataDir, generateAnalysis = generate }) {
         try {
           store.finishAnalysis(id, await generateAnalysis(sources));
         } catch (error) {
-          if (!(error instanceof Problem)) console.error('Analysis failed', error.name);
+          if (!(error instanceof Problem)) console.error('Analysis failed', fields(error).name);
           store.finishAnalysis(id, null, error instanceof Problem ? error.message : '解析中にエラーが発生しました。');
         } finally {
           analyzing = false;
@@ -109,46 +135,48 @@ export function makeApp({ dataDir, generateAnalysis = generate }) {
     }
   }
   app.post('/api/repositories/:id/analyses', async (req, res) => {
-    const repo = store.repository(req.params.id);
-    const { commit, selections, confirmed } = req.body ?? {};
+    const repo = repositoryFrom(req);
+    const { commit, selections, confirmed } = fields(req.body);
     requireThat(confirmed === true, 'Codexへ送る資料を確認してください。');
+    requireThat(typeof commit === 'string', 'コミットSHAが不正です。');
     const { sources } = await selectSources(gitRoot, repo.id, commit, selections);
     const fingerprint = createHash('sha256').update(JSON.stringify({ commit, sources })).digest('hex');
     res.status(202).json(startAnalysis(repo.id, commit, fingerprint, sources));
   });
-  app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id)));
+  app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id, projectId(req))));
   app.post('/api/analyses/:id/retry', (req, res) => {
-    const input = store.analysisInput(req.params.id);
+    const input = store.analysisInput(req.params.id, projectId(req));
     requireThat(input.state === 'failed' && req.body?.confirmed === true, '再送する資料を確認してください。');
     res.status(202).json(startAnalysis(input.repoId, input.commitSha, input.fingerprint, input.sources));
   });
-  app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body)));
-  app.get('/api/sets', (_req, res) => res.json(store.sets()));
-  app.post('/api/sets/:id/start', (req, res) => res.json(store.start(req.params.id)));
-  app.get('/api/sessions/:id', (req, res) => res.json(store.session(req.params.id)));
+  app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body, projectId(req))));
+  app.get('/api/sets', (req, res) => res.json(store.sets(projectId(req))));
+  app.post('/api/sets/:id/start', (req, res) => res.json(store.start(req.params.id, projectId(req))));
+  app.get('/api/sessions/:id', (req, res) => res.json(store.session(req.params.id, projectId(req))));
   app.put('/api/sessions/:id/questions/:question/answer', (req, res) => {
-    res.json(store.answer(req.params.id, req.params.question, req.body?.selected));
+    res.json(store.answer(req.params.id, req.params.question, req.body?.selected, projectId(req)));
   });
   app.put('/api/sessions/:id/questions/:question/feedback', (req, res) => {
-    res.json(store.recordFeedback(req.params.id, req.params.question, req.body));
+    res.json(store.recordFeedback(req.params.id, req.params.question, req.body, projectId(req)));
   });
-  app.get('/api/discoveries', (_req, res) => res.json(store.discoveries()));
-  app.patch('/api/discoveries/:id', (req, res) => res.json(store.updateDiscovery(req.params.id, req.body)));
+  app.get('/api/discoveries', (req, res) => res.json(store.discoveries(projectId(req))));
+  app.patch('/api/discoveries/:id', (req, res) => res.json(store.updateDiscovery(req.params.id, req.body, projectId(req))));
   app.use('/api', (_req, res) => res.status(404).json({ error: '操作が見つかりません。' }));
 
-  const dist = fileURLToPath(new URL('../dist', import.meta.url));
+  const dist = fileURLToPath(new URL('../../dist', import.meta.url));
   app.use(express.static(dist));
-  app.get(/^\/(?:quest|repositories|discoveries)?\/?$/, (_req, res) => {
+  app.get(/^\/(?:quest|repositories|discoveries|admin)?\/?$/, (_req, res) => {
     const index = join(dist, 'index.html');
     if (!existsSync(index)) return res.status(503).send('Run npm run build or use the Vite development server.');
     res.sendFile(index);
   });
 
-  app.use((error, _req, res, _next) => {
+  app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (error instanceof Problem) return res.status(error.status).json({ error: error.message });
-    if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'リクエストの形式が正しくありません。' });
-    if (error.type === 'entity.too.large') return res.status(413).json({ error: '入力が大きすぎます。' });
-    console.error(error.name, error.code ?? '');
+    const { type, name, code } = fields(error);
+    if (type === 'entity.parse.failed') return res.status(400).json({ error: 'リクエストの形式が正しくありません。' });
+    if (type === 'entity.too.large') return res.status(413).json({ error: '入力が大きすぎます。' });
+    console.error(name, code ?? '');
     res.status(500).json({ error: '処理を完了できませんでした。' });
   });
   return { app, store };

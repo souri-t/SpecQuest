@@ -2,38 +2,44 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { run, cleaned, Problem, requireThat, analysisLimit } from './common.js';
+import { run, cleaned, Problem, requireThat, analysisLimit, fields } from './common.js';
+import type { CommandOptions } from './common.js';
+import type { Repository, SourceFile, SourceKind, SourceTree, Preview, SelectedSource, Branch, CommitEntry } from '../shared/contracts.js';
 
-const askpass = fileURLToPath(new URL('./git-askpass.sh', import.meta.url));
+const askpass = fileURLToPath(new URL('../../server/git-askpass.sh', import.meta.url));
 const docxReader = fileURLToPath(new URL('./read-docx.js', import.meta.url));
 const gitFlags = ['-c', 'credential.helper=', '-c', 'http.followRedirects=false', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', '-c', 'gc.auto=0'];
 const fileLimit = 8 * 1024 * 1024;
 const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
-const formats = {
-  document: /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx)$/i,
-  code: /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i,
-  config: /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf)$/i,
-};
+const formats: [SourceKind, RegExp][] = [
+  ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx)$/i],
+  ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i],
+  ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf)$/i],
+];
+type GitCredentials = { username: string; token: string };
+type GitFile = SourceFile & { blob: string };
+type GitTree = Omit<SourceTree, 'included'> & { included: GitFile[] };
+type ExtractedSource = Pick<SelectedSource, 'path' | 'kind' | 'unit' | 'values' | 'digest'>;
 
-export function normalizeUrl(value) {
-  let url;
+export function normalizeUrl(value: unknown) {
+  let url: URL | undefined;
   try { url = new URL(cleaned(value, 2048)); } catch { /* reported below */ }
   requireThat(url?.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash &&
     url.pathname !== '/' && !/%(?:00|0a|0d)/i.test(url.pathname), '認証情報を含まないHTTPSのGit URLを入力してください。');
   return url.href;
 }
 
-export function classify(path) {
+export function classify(path: string): SourceKind | null {
   const parts = path.toLowerCase().split('/');
-  const name = parts.at(-1);
+  const name = parts.at(-1) ?? '';
   if (parts.slice(0, -1).some((part) => excludedFolders.has(part))) return null;
   if (/^\.env(?:\.|$)|^(id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$)|\.npmrc$|\.netrc$)|\.(?:pem|key|p12|pfx|jks|kdbx)$/i.test(name)) return null;
   if (/^(readme|license|changelog|contributing)$/i.test(name)) return 'document';
   if (/^(dockerfile(?:\..+)?|containerfile|makefile|gemfile|procfile|\.gitignore|\.editorconfig)$/i.test(name)) return 'config';
-  return Object.keys(formats).find((kind) => formats[kind].test(name)) ?? null;
+  return formats.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
 }
 
-function git(args, options = {}) {
+function git(args: string[], options: CommandOptions & { credentials?: GitCredentials } = {}) {
   const { credentials, ...rest } = options;
   const env = {
     PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C', LC_ALL: 'C',
@@ -45,7 +51,7 @@ function git(args, options = {}) {
   return run('git', [...gitFlags, ...args], { ...rest, env });
 }
 
-export async function refreshRepository(root, repo, credentials) {
+export async function refreshRepository(root: string, repo: Pick<Repository, 'id' | 'url'>, credentials?: GitCredentials) {
   const cache = join(root, repo.id);
   await mkdir(cache, { recursive: true });
   try {
@@ -61,17 +67,18 @@ export async function refreshRepository(root, repo, credentials) {
     return defaultBranch && branches.some(({ name }) => name === defaultBranch) ? defaultBranch : branches[0].name;
   } catch (error) {
     if (error instanceof Problem) throw error;
-    const reason = error.stderr ?? '';
+    const { stderr, message } = fields(error);
+    const reason = typeof stderr === 'string' ? stderr : '';
     if (/Authentication failed|could not read Username|403|401|access denied|invalid credentials/i.test(reason)) {
       throw new Problem(422, 'Gitの認証に失敗しました。ユーザー名と読み取り用トークンを確認してください。');
     }
     if (/certificate|SSL/i.test(reason)) throw new Problem(422, 'GitサーバーのTLS証明書を確認できませんでした。');
-    if (error.message === 'timeout') throw new Problem(504, 'Gitリポジトリの取得がタイムアウトしました。');
+    if (message === 'timeout') throw new Problem(504, 'Gitリポジトリの取得がタイムアウトしました。');
     throw new Problem(422, 'Gitリポジトリを取得できませんでした。URL、アクセス権、接続を確認してください。');
   }
 }
 
-export async function listBranches(root, repoId) {
+export async function listBranches(root: string, repoId: string): Promise<Branch[]> {
   const output = await git(['for-each-ref', '--format=%(refname:lstrip=3)%09%(objectname)', 'refs/remotes/origin/'],
     { cwd: join(root, repoId), maxBytes: 4 * 1024 * 1024 });
   return output.toString('utf8').trim().split('\n').filter(Boolean).map((line) => {
@@ -80,8 +87,8 @@ export async function listBranches(root, repoId) {
   });
 }
 
-export async function listHistory(root, repoId, commit) {
-  await verifyCommit(root, repoId, commit);
+export async function listHistory(root: string, repoId: string, requestedCommit: unknown): Promise<CommitEntry[]> {
+  const commit = await verifyCommit(root, repoId, requestedCommit);
   const output = await git(['log', '-n', '40', '--format=%H%x00%s%x00', commit, '--'],
     { cwd: join(root, repoId) });
   const rows = output.toString('utf8').split('\0');
@@ -92,18 +99,19 @@ export async function listHistory(root, repoId, commit) {
   return result;
 }
 
-async function verifyCommit(root, repoId, commit) {
+async function verifyCommit(root: string, repoId: string, commit: unknown): Promise<string> {
   requireThat(typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit), 'コミットSHAが不正です。');
   try {
     const type = await git(['cat-file', '-t', commit], { cwd: join(root, repoId) });
     requireThat(type.toString('utf8').trim() === 'commit', '取得済みのコミットを選んでください。', 404);
+    return commit;
   } catch {
     throw new Problem(404, '取得済みのコミットが見つかりません。リポジトリを更新してください。');
   }
 }
 
-export async function listTree(root, repoId, commit) {
-  await verifyCommit(root, repoId, commit);
+export async function listTree(root: string, repoId: string, requestedCommit: unknown): Promise<GitTree> {
+  const commit = await verifyCommit(root, repoId, requestedCommit);
   let output;
   try {
     output = await git(['ls-tree', '-z', '-r', '-l', '--full-tree', commit],
@@ -111,8 +119,8 @@ export async function listTree(root, repoId, commit) {
   } catch {
     throw new Problem(422, 'ファイル一覧を取得できませんでした。');
   }
-  const included = [];
-  const omitted = [];
+  const included: GitFile[] = [];
+  const omitted: SourceTree['omitted'] = [];
   for (const row of output.toString('utf8').split('\0').filter(Boolean)) {
     const tab = row.indexOf('\t');
     const [mode, type, blob, size] = row.slice(0, tab).trim().split(/\s+/);
@@ -129,7 +137,7 @@ export async function listTree(root, repoId, commit) {
   return { included, omitted };
 }
 
-export async function readSource(root, repoId, file) {
+async function readSource(root: string, repoId: string, file: GitFile): Promise<ExtractedSource> {
   const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit });
   try {
     const digest = createHash('sha256').update(buffer).digest('hex');
@@ -154,22 +162,23 @@ export async function readSource(root, repoId, file) {
   }
 }
 
-function normalizeText(text) {
+function normalizeText(text: string) {
   return text.replace(/\r\n?/g, '\n');
 }
 
-export async function selectSources(root, repoId, commit, selections) {
+export async function selectSources(root: string, repoId: string, commit: unknown, selections: unknown): Promise<Preview> {
   requireThat(Array.isArray(selections) && selections.length > 0 && selections.length <= 24, '解析するファイルを1〜24件選択してください。');
   const { included } = await listTree(root, repoId, commit);
   const files = new Map(included.map((file) => [file.path, file]));
-  const unique = new Set();
-  const sources = [];
+  const unique = new Set<string>();
+  const sources: SelectedSource[] = [];
   let bytes = 0;
-  for (const selection of selections) {
-    const file = files.get(selection?.path);
+  for (const rawSelection of selections as unknown[]) {
+    const selection = fields(rawSelection);
+    const file = typeof selection.path === 'string' ? files.get(selection.path) : undefined;
     requireThat(file && !unique.has(file.path), '解析できるファイルを重複なく選択してください。');
     unique.add(file.path);
-    let data;
+    let data: ExtractedSource;
     try {
       data = await readSource(root, repoId, file);
     } catch (error) {
@@ -178,7 +187,8 @@ export async function selectSources(root, repoId, commit, selections) {
     }
     const start = selection.start ?? 1;
     const end = selection.end ?? data.values.length;
-    requireThat(Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end >= start && end <= data.values.length,
+    requireThat(typeof start === 'number' && typeof end === 'number' &&
+      Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end >= start && end <= data.values.length,
       `${file.path} の範囲は1〜${data.values.length}で指定してください。`);
     const values = data.values.slice(start - 1, end);
     bytes += Buffer.byteLength(values.join(data.unit === 'page' ? '\f' : '\n'));
