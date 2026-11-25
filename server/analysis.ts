@@ -2,8 +2,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run, Problem, requireThat, fields, includes } from './common.js';
-import { findingKinds } from '../shared/contracts.js';
+import { diagramLanguages, findingKinds } from '../shared/contracts.js';
 import type { AnalysisResult, Finding, SelectedSource } from '../shared/contracts.js';
+import { readDiagram } from './diagram.js';
 
 const shape = <T extends object>(properties: T) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties });
 const array = <T>(items: T) => ({ type: 'array', items });
@@ -16,6 +17,10 @@ const schema = shape({
   })),
   questions: array(shape({
     analysisId: string, prompt: string, choices: array(string), correctIndex: integer, explanation: string,
+    diagram: { anyOf: [
+      shape({ language: { type: 'string', enum: diagramLanguages }, description: string, source: string }),
+      { type: 'null' },
+    ] },
   })),
 });
 
@@ -67,7 +72,8 @@ export function validateAnalysis(raw: unknown, sources: SelectedSource[]): Analy
       item.choices.every((choice: unknown): choice is string => text(choice, 240)) &&
       new Set(item.choices.map((choice) => choice.trim().normalize('NFKC').toLowerCase())).size === 4);
     return { analysisId: finding.id, prompt: item.prompt.trim(), choices: item.choices.map((choice) => choice.trim()),
-      correctIndex: item.correctIndex, explanation: item.explanation.trim(), evidence: finding.evidence };
+      correctIndex: item.correctIndex, explanation: item.explanation.trim(), evidence: finding.evidence,
+      diagram: readDiagram(item.diagram) };
   });
   return { findings: [...findings.values()], questions };
 }
@@ -80,7 +86,8 @@ const instructions = `選択されたGit資料を読み取り、日本語で仕�
 findingsは0〜10件。種別はDocumented（文書上の仕様）、Implemented（コードから読める挙動）、Discrepancy（文書と実装の不一致）、Undetermined（判断材料不足）。資料が乏しければ少ない件数で構いません。
 Discrepancyは文書と実装が同じ条件で異なる挙動を示す場合に限り、detailに同じ条件と両方の挙動を明記してください。片方が言及していない条件や、用語・状態の同一性を確認できない場合はUndeterminedに分類し、一致している挙動は不一致として登録しないでください。
 evidenceは資料のsourceId、1始まりの元のstartとend、完全一致する短いquoteを含めてください。行は配列から引用し、複数行引用は改行をそのまま使います。PDFはページ内から引用してください。不一致には文書とコードの根拠が必要です。
-questionsは0〜5問。DocumentedまたはImplementedのanalysisIdだけを参照し、文書上か実装上かを問題文で特定してください。正答が資料から一意に決まる問題だけを作り、異なる4つの選択肢と0始まりのcorrectIndex、簡潔なexplanationを付けてください。根拠不足の場合に問題を補作しないでください。`;
+questionsは0〜5問。DocumentedまたはImplementedのanalysisIdだけを参照し、文書上か実装上かを問題文で特定してください。正答が資料から一意に決まる問題だけを作り、異なる4つの選択肢と0始まりのcorrectIndex、簡潔なexplanationを付けてください。根拠不足の場合に問題を補作しないでください。
+図が文脈の理解に役立つ問題にだけdiagramを付けてください。通常はnullを返します。図を付ける場合、languageはmermaidかplantuml、descriptionは図から読み取れる状況の短い代替テキスト、sourceはコードフェンスを含まない図の記述です。選択資料に含まれるUML記述も根拠にできます。図とdescriptionには正答を含めず、基になる資料にない事実は足さないでください。Mermaidはflowchart、sequenceDiagram、classDiagram、stateDiagram-v2、erDiagramのいずれかにし、PlantUMLは@startumlと@endumlで囲みます。図は小さくし、設定ディレクティブ、外部参照、画像、リンク、プリプロセッサ命令を使わないでください。`;
 
 export async function generate(sources: SelectedSource[]): Promise<AnalysisResult> {
   const work = await mkdtemp(join(tmpdir(), 'specquest-codex-'));

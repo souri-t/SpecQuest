@@ -12,7 +12,7 @@ const gitFlags = ['-c', 'credential.helper=', '-c', 'http.followRedirects=false'
 const fileLimit = 8 * 1024 * 1024;
 const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
 const formats: [SourceKind, RegExp][] = [
-  ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx)$/i],
+  ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx|puml|plantuml|mmd|mermaid)$/i],
   ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i],
   ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf)$/i],
 ];

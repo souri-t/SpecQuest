@@ -2,10 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { requireThat, missing, cleaned, fields, includes } from './common.js';
 import { sampleSetId, sampleSessionId, sampleQuestions } from './sample.js';
+import { readDiagram } from './diagram.js';
 import { feedbackTypes, statuses, causes, defaultProjectId } from '../shared/contracts.js';
 import type {
   Analysis, AnalysisJob, AnalysisResult, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
-  Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
+  Diagram, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
 } from '../shared/contracts.js';
 
 const now = () => new Date().toISOString();
@@ -92,7 +93,23 @@ export class Store {
           JSON.stringify(sampleQuestions), now(), defaultProjectId);
       if (seeded.changes) this.db.prepare('INSERT INTO sessions (id, setId, startedAt) VALUES (?, ?, ?)')
         .run(sampleSessionId, sampleSetId, now());
+      else this.addSampleDiagrams();
     });
+  }
+
+  private addSampleDiagrams() {
+    const row = this.db.prepare('SELECT questions FROM quest_sets WHERE id = ?').get(sampleSetId);
+    if (typeof row?.questions !== 'string') return;
+    const questions = parse<Question[]>(row.questions);
+    let changed = false;
+    for (const question of questions) {
+      const sample = sampleQuestions.find(({ id, prompt }) => id === question.id && prompt === question.prompt);
+      if (!question.diagram && sample?.diagram) {
+        question.diagram = sample.diagram;
+        changed = true;
+      }
+    }
+    if (changed) this.db.prepare('UPDATE quest_sets SET questions = ? WHERE id = ?').run(JSON.stringify(questions), sampleSetId);
   }
 
   private migrateProjects() {
@@ -238,8 +255,12 @@ export class Store {
       '承認できる出題案を選択してください。');
       const origin: QuestOrigin = { kind: 'git', name: repositoryName(analysis.url), url: analysis.url,
         commit: analysis.commit, repoId: analysis.repoId };
+      const overrides = this.diagramOverrides(input.diagrams, indexes);
+      const drafts = result.questions.map((question, index) => overrides.has(index)
+        ? { ...question, diagram: overrides.get(index) }
+        : question);
       const questions: Question[] = [...indexes].sort((first, second) => first - second).map((index) => {
-        const question = result.questions[index];
+        const question = drafts[index];
         const topic = result.findings.find((finding) => finding.id === question.analysisId)?.title ?? title;
         return { ...question, topic, id: randomUUID() };
       });
@@ -247,8 +268,23 @@ export class Store {
       this.db.prepare(`INSERT INTO quest_sets
         (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, ?, ?, ?)`)
         .run(setId, title, JSON.stringify(origin), JSON.stringify(questions), id, now(), projectId);
+      if (overrides.size) this.db.prepare('UPDATE analyses SET result = ? WHERE id = ?')
+        .run(JSON.stringify({ ...result, questions: drafts }), id);
       return { setId };
     });
+  }
+
+  private diagramOverrides(input: unknown, indexes: number[]) {
+    const overrides = new Map<number, Diagram | undefined>();
+    if (input === undefined) return overrides;
+    requireThat(Array.isArray(input) && input.length <= indexes.length, '出題する問題の図を指定してください。');
+    for (const item of input as unknown[]) {
+      const { index, diagram } = fields(item);
+      requireThat(typeof index === 'number' && indexes.includes(index) && !overrides.has(index) && diagram !== undefined,
+        '出題する問題の図を重複なく指定してください。');
+      overrides.set(index, readDiagram(diagram));
+    }
+    return overrides;
   }
 
   sets(projectId: string): QuestSet[] {
@@ -290,8 +326,8 @@ export class Store {
     if (row.complete || !question) return { ...progress, complete: true, question: null, selected: null };
     const response = this.response(id, question.id);
     if (response) return { ...progress, complete: false, question, selected: response.selected };
-    const { id: questionId, prompt, choices, topic } = question;
-    return { ...progress, complete: false, question: { id: questionId, prompt, choices, topic }, selected: null };
+    const { id: questionId, prompt, choices, topic, diagram } = question;
+    return { ...progress, complete: false, question: { id: questionId, prompt, choices, topic, diagram }, selected: null };
   }
 
   private sessionData(id: string, projectId: string) {

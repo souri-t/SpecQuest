@@ -3,8 +3,10 @@ import type { FormEvent } from 'react';
 import { Alert, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
   FormControlLabel, MenuItem, TextField } from '@mui/material';
 import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, kindLabels, letters, Tone } from './ui';
+import { DiagramEditor, DiagramFigure } from './Diagrams';
+import { renderDiagramImage } from './diagram-image';
 import type {
-  Analysis, AnalysisJob, AnalysisSummary, Branch, Branches, CommitEntry, Navigate, Preview, QuestSetReference,
+  Analysis, AnalysisJob, AnalysisSummary, Branch, Branches, CommitEntry, Diagram, Navigate, Preview, QuestSetReference,
   Repository, SessionReference, SourceSelection, SourceTree,
 } from '../shared/contracts';
 
@@ -339,6 +341,11 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {
   const [name, setName] = useState(title);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [diagramChanges, setDiagramChanges] = useState(() => new Map<number, Diagram | null>());
+  const [editingDiagram, setEditingDiagram] = useState<number | null>(null);
+  function diagramFor(index: number, initial?: Diagram) {
+    return diagramChanges.has(index) ? diagramChanges.get(index) ?? undefined : initial;
+  }
   useEffect(() => {
     let timer: number | undefined;
     let alive = true;
@@ -359,11 +366,26 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {
   }, [id, repoId]);
 
   async function approve() {
-    if (!analysis) return;
+    if (!analysis?.result) return;
     setBusy(true); setError('');
     try {
-      const result = analysis.setId ? { setId: analysis.setId } : await api<QuestSetReference>('/analyses/' + id + '/approve', 'POST', { indexes: selected, title: name });
-      const session = await api<SessionReference>('/sets/' + result.setId + '/start', 'POST');
+      let setId = analysis.setId;
+      if (!setId) {
+        const questions = analysis.result.questions;
+        await Promise.all(selected.map(async (index) => {
+          const diagram = diagramFor(index, questions[index].diagram);
+          if (!diagram) return;
+          try {
+            await renderDiagramImage(diagram);
+          } catch (problem) {
+            throw new Error(`問題 ${index + 1} の図を確認してください。 ${errorMessage(problem)}`);
+          }
+        }));
+        const diagrams = [...diagramChanges].filter(([index]) => selected.includes(index))
+          .map(([index, diagram]) => ({ index, diagram }));
+        ({ setId } = await api<QuestSetReference>('/analyses/' + id + '/approve', 'POST', { indexes: selected, title: name, diagrams }));
+      }
+      const session = await api<SessionReference>('/sets/' + setId + '/start', 'POST');
       go('/quest?session=' + session.id);
     } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
@@ -405,16 +427,23 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {
     <section className="panel workspace-panel">
       <div className="workspace-heading"><div><h2>出題案</h2><p>回答と根拠を確認し、出題してよい問題を選びます。</p></div></div>
       {!questions.length && <Alert severity="info">資料を根拠に正答を決められる問題が見つかりませんでした。</Alert>}
-      <div className="analysis-items">{questions.map((item, index) => <article className="analysis-item" key={index}>
+      <div className="analysis-items">{questions.map((item, index) => {
+        const diagram = diagramFor(index, item.diagram);
+        return <article className="analysis-item" key={index}>
         {!analysis.setId && <FormControlLabel disabled={busy} label={'問題 ' + (index + 1) + ' を出題する'}
           control={<Checkbox checked={selected.includes(index)} onChange={(event) => setSelected((current) =>
             event.target.checked ? [...current, index] : current.filter((value) => value !== index))} />} />}
         <h3>{item.prompt}</h3>
+        {diagram && <DiagramFigure diagram={diagram} />}
+        {!analysis.setId && <Button size="small" disabled={busy} onClick={() => setEditingDiagram(index)}>
+          {diagram ? '図を編集' : '図を追加'}
+        </Button>}
         <ol className="draft-options">{item.choices.map((choice, position) => <li className={item.correctIndex === position ? 'expected' : ''} key={choice}>
           <span>{letters[position]}. {choice}</span>{item.correctIndex === position && <strong>資料の回答</strong>}
         </li>)}</ol>
         <p>{item.explanation}</p><Evidence evidence={item.evidence} commit={analysis.commit} />
-      </article>)}</div>
+      </article>;
+      })}</div>
       {analysis.setId ? <Button variant="contained" onClick={approve} disabled={busy}>承認済みのQuestを開く</Button>
         : questions.length > 0 && <div className="approve-row">
           <TextField label="Quest名" value={name} onChange={(event) => setName(event.target.value)} slotProps={{ htmlInput: { maxLength: 100 } }} />
@@ -422,5 +451,11 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {
         </div>}
       <ErrorNotice message={error} />
     </section>
+    {editingDiagram !== null && <DiagramEditor
+      diagram={diagramFor(editingDiagram, questions[editingDiagram].diagram)}
+      onClose={() => setEditingDiagram(null)} onSave={(diagram) => {
+        setDiagramChanges((current) => new Map(current).set(editingDiagram, diagram));
+        setEditingDiagram(null);
+      }} />}
   </>;
 }

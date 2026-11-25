@@ -31,6 +31,14 @@ export interface Finding {
   evidence: EvidenceRef[];
 }
 
+export const diagramLanguages = ['mermaid', 'plantuml'] as const;
+export type DiagramLanguage = typeof diagramLanguages[number];
+export interface Diagram {
+  language: DiagramLanguage;
+  description: string;
+  source: string;
+}
+
 export interface QuestionDraft {
   analysisId: string;
   prompt: string;
@@ -38,6 +46,7 @@ export interface QuestionDraft {
   correctIndex: number;
   explanation: string;
   evidence: EvidenceRef[];
+  diagram?: Diagram;
 }
 
 export interface QuestionPrompt {
@@ -45,6 +54,7 @@ export interface QuestionPrompt {
   topic: string;
   prompt: string;
   choices: string[];
+  diagram?: Diagram;
 }
 
 export interface Question extends QuestionPrompt {

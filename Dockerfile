@@ -10,8 +10,11 @@ RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git poppler-utils fonts-noto-cjk \
+    && apt-get install -y --no-install-recommends ca-certificates curl git poppler-utils fonts-noto-cjk default-jre-headless graphviz \
     && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/plantuml \
+    && curl -fsSLo /opt/plantuml/plantuml.jar https://repo.maven.apache.org/maven2/net/sourceforge/plantuml/plantuml/1.2026.10/plantuml-1.2026.10.jar \
+    && printf '%s  %s\n' 71972b58fe9208a78bbed614c806042b8404ca5f24022581d986bd9a1cc9463e /opt/plantuml/plantuml.jar | sha256sum -c - \
     && npm install -g --no-audit --no-fund @openai/codex@0.171.0 \
     && codex --version
 WORKDIR /app

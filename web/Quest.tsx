@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, CircularProgress, TextField } from '@mui/material';
 import { api, ErrorNotice, errorMessage, Evidence, feedbackOptions, Heading, Icon, letters, Tone } from './ui';
+import { DiagramFigure } from './Diagrams';
 import type { FeedbackType, Navigate, QuestSet, Reflection, Session, SessionReference } from '../shared/contracts';
 
 export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; initial: boolean }) {
@@ -128,9 +129,10 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
         <div className="segments" role="progressbar" aria-label="確認済みの問題" aria-valuenow={position} aria-valuemin={0} aria-valuemax={total}>
           {Array.from({ length: total }, (_, i) => <span className={i < position ? 'is-done' : i === position ? 'is-current' : ''} key={i} />)}
         </div>
+        <h2 id="question-heading" tabIndex={-1} ref={revealed ? undefined : rememberFocus}>{question.prompt}</h2>
+        {question.diagram && <DiagramFigure diagram={question.diagram} />}
         {!revealed ? <form onSubmit={(event) => { event.preventDefault(); if (choice !== null && !busy) void submit('answer', { selected: choice }); }}>
-          <fieldset>
-            <legend id="question-heading" tabIndex={-1} ref={rememberFocus}>{question.prompt}</legend>
+          <fieldset aria-labelledby="question-heading">
             <div className="answer-options">
               {question.choices.map((option, index) => <label className={'answer-option' + (choice === index ? ' selected' : '')} key={option}>
                 <input type="radio" name="answer" checked={choice === index} onChange={() => setChoice(index)} disabled={busy} />
@@ -141,7 +143,6 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
           <ErrorNotice message={error} />
           <div className="quest-actions"><Button type="submit" variant="contained" disabled={choice === null || busy}>回答を確定</Button></div>
         </form> : <>
-          <h2 className="question-title">{question.prompt}</h2>
           <div className="result-block">
             <h3 tabIndex={-1} ref={rememberFocus}>資料に基づく回答</h3>
             <div className="answer-summary"><span>自分の回答</span><strong>{letters[selected]}. {question.choices[selected]}</strong></div>

@@ -11,12 +11,22 @@ import { makeApp } from '../server/index.js';
 import { run, Problem } from '../server/common.js';
 import { validateAnalysis } from '../server/analysis.js';
 import { Store } from '../server/store.js';
+import { readDiagram } from '../server/diagram.js';
 import { sampleQuestions } from '../server/sample.js';
 import { defaultProjectId } from '../shared/contracts.js';
 import type {
-  Analysis, AnalysisJob, Branches, CommitEntry, Discovery, Preview, Project, QuestSetReference, Repository,
+  Analysis, AnalysisJob, Branches, CommitEntry, Diagram, Discovery, Preview, Project, QuestSetReference, Repository,
   SelectedSource, Session, SessionReference, SourceTree,
 } from '../shared/contracts.js';
+
+const mermaidDiagram: Diagram = {
+  language: 'mermaid', description: '発送済みの注文にキャンセル要求が届く。',
+  source: 'flowchart LR\n  A[発送済み] --> B[キャンセル要求]',
+};
+const plantUmlDiagram: Diagram = {
+  language: 'plantuml', description: '利用者がキャンセルを要求する。',
+  source: '@startuml\nUser -> System: キャンセル要求\n@enduml',
+};
 
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1');
@@ -125,7 +135,8 @@ function makeResult(sources: SelectedSource[]) {
     ],
     questions: [
       { analysisId: 'doc', prompt: '仕様書上、発送済みの注文はキャンセルできますか？',
-        choices: ['許可する', '拒否する', '返金する', '保留する'], correctIndex: 1, explanation: '仕様書は発送後のキャンセルを拒否します。' },
+        choices: ['許可する', '拒否する', '返金する', '保留する'], correctIndex: 1,
+        explanation: '仕様書は発送後のキャンセルを拒否します。', diagram: mermaidDiagram },
     ],
   };
 }
@@ -193,14 +204,22 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   const analysis = await request<Analysis>('/analyses/' + job.id);
   assert.equal(analysis.state, 'succeeded');
   assert.equal(analysis.result?.findings[1].evidence.length, 2);
+  assert.deepEqual(analysis.result?.questions[0].diagram, mermaidDiagram);
   assert.equal((await request<AnalysisJob>(path + '/analyses', 'POST', { commit, selections, confirmed: true }, 202)).id, job.id);
   assert.equal(runs, 2);
-  const approved = await request<QuestSetReference>('/analyses/' + job.id + '/approve', 'POST', { indexes: [0], title: '注文' });
+  await request('/analyses/' + job.id + '/approve', 'POST', {
+    indexes: [0], title: '注文', diagrams: [{ index: 1, diagram: plantUmlDiagram }],
+  }, 400);
+  const approved = await request<QuestSetReference>('/analyses/' + job.id + '/approve', 'POST', {
+    indexes: [0], title: '注文', diagrams: [{ index: 0, diagram: plantUmlDiagram }],
+  });
+  assert.deepEqual((await request<Analysis>('/analyses/' + job.id)).result?.questions[0].diagram, plantUmlDiagram);
   assert.deepEqual(await request('/analyses/' + job.id + '/approve', 'POST', { indexes: [0], title: '注文' }), approved);
   const session = await request<SessionReference>('/sets/' + approved.setId + '/start', 'POST');
   const { question } = await request<Session>('/sessions/' + session.id);
   assert.ok(question);
   assert.ok(!('correctIndex' in question));
+  assert.deepEqual(question.diagram, plantUmlDiagram);
   const questionUrl = '/sessions/' + session.id + '/questions/' + question.id;
   await request(questionUrl + '/answer', 'PUT', { selected: 1 });
   const feedback = { type: 'Discomfort', detail: '仕様と実装の対応を確認したい。' };
@@ -218,6 +237,7 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   assert.equal(items.length, 1);
   assert.equal(items[0].origin.commit, commit);
   assert.equal(items[0].detail, feedback.detail);
+  assert.deepEqual(items[0].question.diagram, plantUmlDiagram);
   assert.match(items[0].question.evidence[0].quote, /できません/);
   const discovery = '/discoveries/' + items[0].id;
   await request(discovery, 'PATCH', { status: 'Resolved' }, 400);
@@ -280,6 +300,16 @@ test('optional comments are retained for all feedback types and can be reopened 
   assert.equal(store.sets(defaultProjectId)[0].completedSession, id);
   assert.equal(store.db.prepare('SELECT count(*) AS count FROM feedback').get()?.count, 5);
   assert.equal(store.discoveries(defaultProjectId).length, 2);
+});
+
+test('diagram sources are optional and reject external assets and directives', () => {
+  assert.equal(readDiagram(null), undefined);
+  assert.deepEqual(readDiagram(mermaidDiagram), mermaidDiagram);
+  assert.deepEqual(readDiagram(plantUmlDiagram), plantUmlDiagram);
+  assert.throws(() => readDiagram({ ...mermaidDiagram, source: 'flowchart LR\nA@{img: "photo.png"}' }), /画像/);
+  assert.throws(() => readDiagram({ ...mermaidDiagram, source: '%%{init: {"securityLevel":"loose"}}%%\nflowchart LR\nA --> B' }), /ディレクティブ/);
+  assert.throws(() => readDiagram({ ...plantUmlDiagram, source: '@startuml\n!include diagram.puml\n@enduml' }), /プリプロセッサ/);
+  assert.throws(() => readDiagram({ ...plantUmlDiagram, source: '<svg/>' }), /外部リソース/);
 });
 
 test('existing SQLite repositories, analyses, sessions and discoveries migrate to the default project', async (t) => {

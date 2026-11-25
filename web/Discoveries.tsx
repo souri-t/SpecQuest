@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, TextField } from '@mui/material';
 import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
 import type { Discovery, DiscoveryFeedbackType, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
+import { DiagramFigure } from './Diagrams';
 
 export function Discoveries({ go }: { go: Navigate }) {
   const [items, setItems] = useState<Discovery[] | null>(null);
@@ -88,6 +89,7 @@ function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: 
         <div className="dialog-fields">
           <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
           <h3>{question.prompt}</h3>
+          {question.diagram && <DiagramFigure diagram={question.diagram} />}
           <div className="answer-summary"><span>自分の回答</span><strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
           <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>
           <Evidence evidence={question.evidence} commit={item.origin.commit} />

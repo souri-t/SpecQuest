@@ -10,6 +10,7 @@ import { generate } from './analysis.js';
 import { normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources } from './git.js';
 import { defaultProjectId } from '../shared/contracts.js';
 import type { AnalysisJob, AnalysisResult, Repository, SelectedSource } from '../shared/contracts.js';
+import { readDiagram, renderPlantUml } from './diagram.js';
 
 interface AppOptions {
   dataDir: string;
@@ -24,6 +25,7 @@ export function makeApp({ dataDir, generateAnalysis = generate }: AppOptions) {
   const app = express();
   const refreshes = new Set<string>();
   let analyzing = false;
+  let activeDiagramRenders = 0;
 
   app.disable('x-powered-by');
   app.use((req, res, next) => {
@@ -48,6 +50,19 @@ export function makeApp({ dataDir, generateAnalysis = generate }: AppOptions) {
   }, express.json({ limit: '128kb' }));
 
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
+  app.post('/api/diagrams/plantuml', async (req, res) => {
+    const diagram = readDiagram(req.body);
+    requireThat(diagram?.language === 'plantuml', 'PlantUMLの記述を入力してください。');
+    requireThat(activeDiagramRenders < 6, '図の生成が混み合っています。少し待って再試行してください。', 429);
+    activeDiagramRenders += 1;
+    try {
+      const svg = await renderPlantUml(diagram);
+      res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      res.type('image/svg+xml').send(svg);
+    } finally {
+      activeDiagramRenders -= 1;
+    }
+  });
   app.get('/api/projects', (_req, res) => res.json(store.projects()));
   app.post('/api/projects', (req, res) => res.status(201).json(store.saveProject(req.body)));
   app.patch('/api/projects/:id', (req, res) => res.json(store.saveProject(req.body, req.params.id)));
