@@ -1,0 +1,190 @@
+import { mkdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { run, cleaned, Problem, requireThat, analysisLimit } from './common.js';
+
+const askpass = fileURLToPath(new URL('./git-askpass.sh', import.meta.url));
+const docxReader = fileURLToPath(new URL('./read-docx.js', import.meta.url));
+const gitFlags = ['-c', 'credential.helper=', '-c', 'http.followRedirects=false', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', '-c', 'gc.auto=0'];
+const fileLimit = 8 * 1024 * 1024;
+const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
+const formats = {
+  document: /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx)$/i,
+  code: /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i,
+  config: /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf)$/i,
+};
+
+export function normalizeUrl(value) {
+  let url;
+  try { url = new URL(cleaned(value, 2048)); } catch { /* reported below */ }
+  requireThat(url?.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash &&
+    url.pathname !== '/' && !/%(?:00|0a|0d)/i.test(url.pathname), '認証情報を含まないHTTPSのGit URLを入力してください。');
+  return url.href;
+}
+
+export function classify(path) {
+  const parts = path.toLowerCase().split('/');
+  const name = parts.at(-1);
+  if (parts.slice(0, -1).some((part) => excludedFolders.has(part))) return null;
+  if (/^\.env(?:\.|$)|^(id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$)|\.npmrc$|\.netrc$)|\.(?:pem|key|p12|pfx|jks|kdbx)$/i.test(name)) return null;
+  if (/^(readme|license|changelog|contributing)$/i.test(name)) return 'document';
+  if (/^(dockerfile(?:\..+)?|containerfile|makefile|gemfile|procfile|\.gitignore|\.editorconfig)$/i.test(name)) return 'config';
+  return Object.keys(formats).find((kind) => formats[kind].test(name)) ?? null;
+}
+
+function git(args, options = {}) {
+  const { credentials, ...rest } = options;
+  const env = {
+    PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C', LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: credentials ? askpass : '/bin/false',
+    SPECQUEST_GIT_USERNAME: credentials?.username, SPECQUEST_GIT_TOKEN: credentials?.token,
+    GIT_SSL_CAINFO: process.env.SSL_CERT_FILE,
+  };
+  return run('git', [...gitFlags, ...args], { ...rest, env });
+}
+
+export async function refreshRepository(root, repo, credentials) {
+  const cache = join(root, repo.id);
+  await mkdir(cache, { recursive: true });
+  try {
+    const cwd = await realpath(cache);
+    const opts = { cwd, credentials, timeout: 120000, maxBytes: 4 * 1024 * 1024 };
+    const remote = (await git(['ls-remote', '--symref', '--', repo.url, 'HEAD'], opts)).toString('utf8');
+    const defaultBranch = /^ref: refs\/heads\/([^\n\t]+)\tHEAD$/m.exec(remote)?.[1] ?? null;
+    await git(['init', '--bare', '--template='], { cwd });
+    await git(['fetch', '--no-tags', '--no-recurse-submodules', '--prune', '--', repo.url,
+      '+refs/heads/*:refs/remotes/origin/*'], opts);
+    const branches = await listBranches(root, repo.id);
+    requireThat(branches.length > 0, 'このリポジトリには取得可能なブランチがありません。', 422);
+    return defaultBranch && branches.some(({ name }) => name === defaultBranch) ? defaultBranch : branches[0].name;
+  } catch (error) {
+    if (error instanceof Problem) throw error;
+    const reason = error.stderr ?? '';
+    if (/Authentication failed|could not read Username|403|401|access denied|invalid credentials/i.test(reason)) {
+      throw new Problem(422, 'Gitの認証に失敗しました。ユーザー名と読み取り用トークンを確認してください。');
+    }
+    if (/certificate|SSL/i.test(reason)) throw new Problem(422, 'GitサーバーのTLS証明書を確認できませんでした。');
+    if (error.message === 'timeout') throw new Problem(504, 'Gitリポジトリの取得がタイムアウトしました。');
+    throw new Problem(422, 'Gitリポジトリを取得できませんでした。URL、アクセス権、接続を確認してください。');
+  }
+}
+
+export async function listBranches(root, repoId) {
+  const output = await git(['for-each-ref', '--format=%(refname:lstrip=3)%09%(objectname)', 'refs/remotes/origin/'],
+    { cwd: join(root, repoId), maxBytes: 4 * 1024 * 1024 });
+  return output.toString('utf8').trim().split('\n').filter(Boolean).map((line) => {
+    const [name, commit] = line.split('\t');
+    return { name, commit };
+  });
+}
+
+export async function listHistory(root, repoId, commit) {
+  await verifyCommit(root, repoId, commit);
+  const output = await git(['log', '-n', '40', '--format=%H%x00%s%x00', commit, '--'],
+    { cwd: join(root, repoId) });
+  const rows = output.toString('utf8').split('\0');
+  const result = [];
+  for (let index = 0; index + 1 < rows.length; index += 2) {
+    result.push({ commit: rows[index].trim(), subject: rows[index + 1] });
+  }
+  return result;
+}
+
+async function verifyCommit(root, repoId, commit) {
+  requireThat(typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit), 'コミットSHAが不正です。');
+  try {
+    const type = await git(['cat-file', '-t', commit], { cwd: join(root, repoId) });
+    requireThat(type.toString('utf8').trim() === 'commit', '取得済みのコミットを選んでください。', 404);
+  } catch {
+    throw new Problem(404, '取得済みのコミットが見つかりません。リポジトリを更新してください。');
+  }
+}
+
+export async function listTree(root, repoId, commit) {
+  await verifyCommit(root, repoId, commit);
+  let output;
+  try {
+    output = await git(['ls-tree', '-z', '-r', '-l', '--full-tree', commit],
+      { cwd: join(root, repoId), maxBytes: 16 * 1024 * 1024 });
+  } catch {
+    throw new Problem(422, 'ファイル一覧を取得できませんでした。');
+  }
+  const included = [];
+  const omitted = [];
+  for (const row of output.toString('utf8').split('\0').filter(Boolean)) {
+    const tab = row.indexOf('\t');
+    const [mode, type, blob, size] = row.slice(0, tab).trim().split(/\s+/);
+    const path = row.slice(tab + 1);
+    const kind = classify(path);
+    if (type === 'blob' && /^100(?:644|755)$/.test(mode) && kind && Number(size) <= fileLimit && !path.includes('\uFFFD')) {
+      included.push({ path, kind, size: Number(size), blob });
+      continue;
+    }
+    const reason = mode === '120000' ? 'シンボリックリンク' : type === 'commit' ? 'サブモジュール'
+      : Number(size) > fileLimit ? '8 MiBを超えるファイル' : '対象外の形式またはパス';
+    omitted.push({ path, reason });
+  }
+  return { included, omitted };
+}
+
+export async function readSource(root, repoId, file) {
+  const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit });
+  try {
+    const digest = createHash('sha256').update(buffer).digest('hex');
+    if (/\.pdf$/i.test(file.path)) {
+      const text = await run('pdftotext', ['-enc', 'UTF-8', '-layout', '-', '-'], { input: buffer, maxBytes: fileLimit, timeout: 20000 });
+      const pages = text.toString('utf8').replace(/\f$/, '').split('\f').map(normalizeText);
+      requireThat(pages.some((page) => page.trim()), 'PDFからテキストを抽出できません。画像のみのPDFは対象外です。', 422);
+      return { path: file.path, kind: file.kind, unit: 'page', values: pages, digest };
+    }
+    const text = /\.docx$/i.test(file.path)
+      ? await run(process.execPath, ['--max-old-space-size=96', docxReader], {
+        input: buffer, maxBytes: fileLimit, timeout: 12000,
+      })
+      : buffer;
+    const content = normalizeText(new TextDecoder('utf-8', { fatal: true }).decode(text));
+    requireThat(content.trim() && !content.includes('\0'), 'UTF-8のテキストを読み取れません。', 422);
+    requireThat(!/^version https:\/\/git-lfs\.github\.com\/spec\/v1\n/.test(content), 'Git LFSで管理されたファイルは対象外です。', 422);
+    return { path: file.path, kind: file.kind, unit: 'line', values: content.split('\n'), digest };
+  } catch (error) {
+    if (error instanceof Problem) throw error;
+    throw new Problem(422, 'テキストを抽出できません。この形式ではUTF-8テキスト、テキスト付きPDF、Word（.docx）を読み取れます。');
+  }
+}
+
+function normalizeText(text) {
+  return text.replace(/\r\n?/g, '\n');
+}
+
+export async function selectSources(root, repoId, commit, selections) {
+  requireThat(Array.isArray(selections) && selections.length > 0 && selections.length <= 24, '解析するファイルを1〜24件選択してください。');
+  const { included } = await listTree(root, repoId, commit);
+  const files = new Map(included.map((file) => [file.path, file]));
+  const unique = new Set();
+  const sources = [];
+  let bytes = 0;
+  for (const selection of selections) {
+    const file = files.get(selection?.path);
+    requireThat(file && !unique.has(file.path), '解析できるファイルを重複なく選択してください。');
+    unique.add(file.path);
+    let data;
+    try {
+      data = await readSource(root, repoId, file);
+    } catch (error) {
+      if (error instanceof Problem) throw new Problem(error.status, `「${file.path}」を読み取れません。 ${error.message}`);
+      throw error;
+    }
+    const start = selection.start ?? 1;
+    const end = selection.end ?? data.values.length;
+    requireThat(Number.isInteger(start) && Number.isInteger(end) && start >= 1 && end >= start && end <= data.values.length,
+      `${file.path} の範囲は1〜${data.values.length}で指定してください。`);
+    const values = data.values.slice(start - 1, end);
+    bytes += Buffer.byteLength(values.join(data.unit === 'page' ? '\f' : '\n'));
+    requireThat(bytes <= analysisLimit, '資料本文が48 KiBを超えています。対象ファイルや範囲を絞ってください。', 413);
+    sources.push({ id: `S${sources.length + 1}`, path: data.path, kind: data.kind, unit: data.unit,
+      start, end, total: data.values.length, values, digest: data.digest });
+  }
+  return { sources, bytes };
+}

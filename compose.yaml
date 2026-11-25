@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:${SPECQUEST_PORT:-4173}:4173"
+    volumes:
+      - data:/app/data
+      - codex:/home/node/.codex
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4173/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+volumes:
+  data:
+  codex:

@@ -1,0 +1,409 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Alert, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
+  FormControlLabel, MenuItem, TextField } from '@mui/material';
+import { api, dateLabel, ErrorNotice, Evidence, findingLabels, Heading, Icon, kindLabels, letters, Tone } from './ui';
+
+const limit = 48 * 1024;
+const displayName = (url) => new URL(url).pathname.replace(/\/$/, '').replace(/\.git$/, '').split('/').filter(Boolean).slice(-2).join('/');
+
+export function Repositories({ repoId, analysisId, go }) {
+  const [repos, setRepos] = useState(null);
+  const [dialog, setDialog] = useState(null);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const repository = repos?.find((item) => item.id === repoId);
+  useEffect(() => {
+    let alive = true;
+    api('/repositories').then((items) => alive && setRepos(items)).catch((problem) => alive && setError(problem.message));
+    return () => { alive = false; };
+  }, [revision]);
+  const open = (id, analysis, replace = false) => {
+    const params = new URLSearchParams();
+    if (id) params.set('repo', id);
+    if (analysis) params.set('analysis', analysis);
+    go('/repositories' + (params.size ? '?' + params : ''), replace);
+  };
+
+  return <>
+    <Heading label="Git repositories" title="リポジトリ" description="同じコミットの仕様書とソースコードを選び、解析して出題案を作成します。">
+      <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setDialog({})}>リポジトリを登録</Button>
+    </Heading>
+    <ErrorNotice message={error} />
+    {!repos && !error && <CircularProgress size={25} aria-label="読み込み中" />}
+    {repos?.length === 0 && <section className="panel empty-state">
+      <span className="tile-icon"><Icon name="git" size={26} /></span>
+      <h2>リポジトリを登録すると解析を始められます</h2>
+      <p>HTTPSのGit URLを使って、公開・非公開リポジトリのファイルを取得できます。</p>
+      <Button variant="outlined" onClick={() => setDialog({})}>Git URLを登録</Button>
+    </section>}
+    {repos?.length > 0 && <div className="repo-layout">
+      <aside className="panel repo-nav">
+        <h2>登録済みリポジトリ</h2>
+        <nav aria-label="登録済みリポジトリ">
+          {repos.map((repo) => <button key={repo.id} type="button" className={'repo-nav-item' + (repo.id === repoId ? ' active' : '')}
+            aria-current={repo.id === repoId ? 'page' : undefined} onClick={() => open(repo.id)}>
+            <Icon name="git" size={18} /><span>{displayName(repo.url)}</span><Icon name="chevron" size={15} />
+          </button>)}
+        </nav>
+      </aside>
+      {repository ? <RepositoryWorkspace key={repository.id + ':' + revision} repo={repository}
+        analysisId={analysisId} selectAnalysis={(id) => open(repository.id, id)} go={go}
+        onRefresh={() => setDialog(repository)} />
+        : <section className="panel empty-state"><h2>リポジトリを選択</h2><p>左側の一覧から解析するリポジトリを選びます。</p></section>}
+    </div>}
+    {dialog && <RepositoryDialog repo={dialog.id ? dialog : null} onClose={() => setDialog(null)} onSave={(repo) => {
+      setDialog(null); setError(''); setRevision((value) => value + 1); open(repo.id, null, Boolean(dialog.id));
+    }} />}
+  </>;
+}
+
+function RepositoryDialog({ repo, onClose, onSave }) {
+  const [url, setUrl] = useState(repo?.url ?? '');
+  const [username, setUsername] = useState('');
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    const isRefresh = Boolean(repo);
+    const values = { url, username, token };
+    setToken('');
+    try {
+      const value = await api(isRefresh ? '/repositories/' + repo.id + '/refresh' : '/repositories', 'POST', values);
+      onSave(value);
+    } catch (problem) { setError(problem.message); }
+    finally { setBusy(false); }
+  }
+
+  return <Dialog open onClose={() => !busy && onClose()} fullWidth maxWidth="sm" aria-labelledby="repo-dialog-title">
+    <form onSubmit={submit}>
+      <DialogTitle id="repo-dialog-title">{repo ? 'リポジトリを更新' : 'リポジトリを登録'}</DialogTitle>
+      <DialogContent>
+        <div className="form-stack dialog-fields">
+          <TextField label="HTTPSのGit URL" value={url} onChange={(event) => setUrl(event.target.value)} type="url" required disabled={busy || Boolean(repo)}
+            placeholder="https://github.com/owner/repository.git" autoFocus={!repo} />
+          <p className="muted compact">非公開リポジトリには、Gitのユーザー名と読み取り用トークンを入力します。認証情報は今回の取得だけに使います。</p>
+          <TextField label="Gitのユーザー名" value={username} onChange={(event) => setUsername(event.target.value)} required={Boolean(token)} disabled={busy} autoComplete="off" />
+          <TextField label="読み取り用トークン" type="password" value={token} onChange={(event) => setToken(event.target.value)} disabled={busy} autoComplete="new-password" />
+        </div>
+        <ErrorNotice message={error} />
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose} disabled={busy}>キャンセル</Button>
+        <Button variant="contained" type="submit" disabled={busy || !url.trim()}>{busy ? '取得中…' : 'Gitから取得'}</Button>
+      </DialogActions>
+    </form>
+  </Dialog>;
+}
+
+function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }) {
+  const [branches, setBranches] = useState([]);
+  const [branch, setBranch] = useState('');
+  const [history, setHistory] = useState([]);
+  const [commit, setCommit] = useState('');
+  const [commitInput, setCommitInput] = useState('');
+  const [tree, setTree] = useState(null);
+  const [analyses, setAnalyses] = useState(null);
+  const [error, setError] = useState('');
+  const base = '/repositories/' + repo.id;
+  const head = branches.find((item) => item.name === branch)?.commit;
+
+  useEffect(() => {
+    let alive = true;
+    api(base + '/branches').then((value) => {
+      if (!alive) return;
+      setBranches(value.branches); setBranch(value.defaultBranch);
+      setCommit(value.branches.find(({ name }) => name === value.defaultBranch)?.commit ?? '');
+    }).catch((problem) => alive && setError(problem.message));
+    return () => { alive = false; };
+  }, [base]);
+  useEffect(() => {
+    let alive = true;
+    setHistory([]);
+    if (head) api(base + '/history?commit=' + head).then((items) => alive && setHistory(items))
+      .catch((problem) => alive && setError(problem.message));
+    return () => { alive = false; };
+  }, [base, head]);
+  useEffect(() => {
+    let alive = true;
+    setTree(null);
+    if (commit) {
+      setError('');
+      api(base + '/tree?commit=' + commit).then((value) => alive && setTree(value))
+        .catch((problem) => alive && setError(problem.message));
+    }
+    return () => { alive = false; };
+  }, [base, commit]);
+  useEffect(() => {
+    let alive = true;
+    if (!analysisId) api(base + '/analyses').then((items) => alive && setAnalyses(items))
+      .catch((problem) => alive && setError(problem.message));
+    return () => { alive = false; };
+  }, [base, analysisId]);
+
+  return <div className="workspace-stack">
+    <section className="panel workspace-panel">
+      <div className="workspace-heading">
+        <div><h2>{displayName(repo.url)}</h2><p className="breakable">{repo.url}</p></div>
+        <Button variant="outlined" size="small" startIcon={<Icon name="refresh" size={17} />} onClick={onRefresh}>Gitを更新</Button>
+      </div>
+      {analysisId ? <Button size="small" startIcon={<Icon name="back" size={16} />} onClick={() => selectAnalysis(null)}>資料の選択に戻る</Button> :
+        <><div className="revision-fields">
+          <TextField select label="ブランチ" value={branch} disabled={!branches.length} onChange={(event) => {
+            setBranch(event.target.value);
+            setCommit(branches.find((item) => item.name === event.target.value)?.commit ?? '');
+          }}>{branches.map((item) => <MenuItem key={item.name} value={item.name}>{item.name}</MenuItem>)}</TextField>
+          <TextField select label="コミット" value={commit} disabled={!history.length} onChange={(event) => setCommit(event.target.value)}>
+            {head && !history.some((item) => item.commit === head) && <MenuItem value={head}>{head.slice(0, 10)} · 最新</MenuItem>}
+            {commit && commit !== head && !history.some((item) => item.commit === commit) &&
+              <MenuItem value={commit}>{commit.slice(0, 10)} · SHA指定</MenuItem>}
+            {history.map((item) => <MenuItem key={item.commit} value={item.commit}>{item.commit.slice(0, 10)} · {item.subject}</MenuItem>)}
+          </TextField>
+        </div>
+        <details className="omitted">
+          <summary>コミットSHAを指定する</summary>
+          <form className="approve-row" onSubmit={(event) => { event.preventDefault(); setCommit(commitInput.trim().toLowerCase()); }}>
+            <TextField label="コミットSHA" value={commitInput} onChange={(event) => setCommitInput(event.target.value)}
+              slotProps={{ htmlInput: { maxLength: 64 } }} />
+            <Button type="submit" variant="outlined" disabled={!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitInput.trim())}>
+              このコミットを表示
+            </Button>
+          </form>
+        </details></>}
+    </section>
+    <ErrorNotice message={error} />
+    {analysisId ? <AnalysisReview key={analysisId} id={analysisId} repoId={repo.id} title={displayName(repo.url)} go={go}
+      onBack={() => selectAnalysis(null)} onRetry={selectAnalysis} /> : <>
+      {!tree && !error && <CircularProgress size={24} aria-label="ファイル一覧を読み込み中" />}
+      {tree && <SourcePicker key={commit} tree={tree} commit={commit} base={base} selectAnalysis={selectAnalysis} />}
+      {analyses?.length > 0 && <section className="panel workspace-panel analysis-history">
+        <h2>解析履歴</h2>
+        {analyses.map((item) => <button key={item.id} type="button" className="history-row" onClick={() => selectAnalysis(item.id)}>
+          <span>{dateLabel(item.createdAt)}</span><code>{item.commit.slice(0, 10)}</code>
+          <Tone tone={item.state === 'failed' ? 'amber' : 'blue'}>{item.setId ? '出題済み' : { failed: '失敗', running: '解析中', succeeded: '確認待ち' }[item.state]}</Tone>
+          <Icon name="chevron" size={17} />
+        </button>)}
+      </section>}
+    </>}
+  </div>;
+}
+
+function SourcePicker({ tree, commit, base, selectAnalysis }) {
+  const [query, setQuery] = useState('');
+  const [folder, setFolder] = useState('');
+  const [selected, setSelected] = useState(new Map());
+  const [page, setPage] = useState(0);
+  const [preview, setPreview] = useState(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const folders = useMemo(() => {
+    const paths = new Set();
+    for (const { path } of tree.included) {
+      const parts = path.split('/');
+      for (let i = 1; i < parts.length; i += 1) paths.add(parts.slice(0, i).join('/'));
+    }
+    return [...paths].sort();
+  }, [tree]);
+  const pageSize = 45;
+  const matchQuery = (path) => path.toLowerCase().includes(query.toLowerCase().trim()) && (!folder || path.startsWith(folder + '/'));
+  const visible = tree.included.filter(({ path }) => matchQuery(path));
+  const omitted = tree.omitted.filter(({ path }) => matchQuery(path));
+  const selections = [...selected].map(([path, range]) => ({ path,
+    start: range.start === '' ? undefined : Number(range.start), end: range.end === '' ? undefined : Number(range.end) }));
+
+  function update(next) {
+    if (next.size > 24) {
+      setError('解析するファイルは24件までです。対象を絞ってください。');
+      return;
+    }
+    setSelected(next); setPreview(null); setConfirmed(false); setError('');
+  }
+  function toggle(path) {
+    const next = new Map(selected);
+    if (next.has(path)) next.delete(path);
+    else next.set(path, { start: '', end: '' });
+    update(next);
+  }
+  function range(path, key, value) {
+    const next = new Map(selected);
+    next.set(path, { ...next.get(path), [key]: value });
+    update(next);
+  }
+  async function loadPreview() {
+    setBusy('preview'); setError(''); setPreview(null); setConfirmed(false);
+    try { setPreview(await api(base + '/preview', 'POST', { commit, selections })); }
+    catch (problem) { setError(problem.message); }
+    finally { setBusy(''); }
+  }
+  async function analyze() {
+    setBusy('analysis'); setError('');
+    try {
+      const value = await api(base + '/analyses', 'POST', { commit, selections, confirmed });
+      selectAnalysis(value.id);
+    } catch (problem) { setError(problem.message); }
+    finally { setBusy(''); }
+  }
+
+  return <>
+    <section className="panel workspace-panel">
+      <div className="workspace-heading"><div><h2>解析する資料</h2><p>コミット <code>{commit.slice(0, 10)}</code></p></div>
+        <Tone>{selected.size}件選択</Tone></div>
+      <div className="revision-fields">
+        <TextField label="ファイル名・パスで検索" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} />
+        <TextField select label="フォルダ" value={folder} onChange={(event) => { setFolder(event.target.value); setPage(0); }}>
+          <MenuItem value="">すべてのフォルダ</MenuItem>
+          {folders.map((path) => <MenuItem key={path} value={path}>{path}</MenuItem>)}
+        </TextField>
+      </div>
+      {folder && visible.length > 0 && <Button onClick={() => {
+        const next = new Map(selected);
+        for (const { path } of visible) if (!next.has(path)) next.set(path, { start: '', end: '' });
+        update(next);
+      }} disabled={Boolean(busy)}>表示中のフォルダから一括選択</Button>}
+      <div className="file-list">
+        {visible.slice(page * pageSize, (page + 1) * pageSize).map(({ path, kind }) => <div className="file-row" key={path}>
+          <FormControlLabel control={<Checkbox checked={selected.has(path)} onChange={() => toggle(path)} disabled={Boolean(busy)} />}
+            label={<span><Icon name="source" size={16} />{path}</span>} />
+          <span className="file-kind">{kindLabels[kind]}</span>
+        </div>)}
+        {!visible.length && <p className="muted">条件に一致するファイルがありません。</p>}
+      </div>
+      {visible.length > pageSize && <div className="pager">
+        <Button disabled={page === 0} onClick={() => setPage((value) => value - 1)}>前へ</Button>
+        <span>{page + 1} / {Math.ceil(visible.length / pageSize)}</span>
+        <Button disabled={(page + 1) * pageSize >= visible.length} onClick={() => setPage((value) => value + 1)}>次へ</Button>
+      </div>}
+      {omitted.length > 0 && <details className="omitted">
+        <summary>取り込み対象外のファイル（{omitted.length}件）</summary>
+        {omitted.slice(0, 60).map(({ path, reason }) => <p key={path}><code>{path}</code> · {reason}</p>)}
+        {omitted.length > 60 && <p>パスの検索で表示範囲を絞れます。</p>}
+      </details>}
+    </section>
+
+    {selected.size > 0 && <section className="panel workspace-panel">
+      <div className="workspace-heading"><div><h2>送信範囲の確認</h2><p>行・ページ番号を空欄にすると、該当ファイルの先頭または末尾まで読み取ります。</p></div></div>
+      <div className="ranges">
+        {[...selected].map(([path, value]) => <div className="range-row" key={path}>
+          <span className="breakable">{path}</span>
+          <TextField size="small" type="number" label={/\.pdf$/i.test(path) ? '開始ページ' : '開始行'} value={value.start}
+            onChange={(event) => range(path, 'start', event.target.value)} disabled={Boolean(busy)}
+            slotProps={{ htmlInput: { min: 1, 'aria-label': path + ' 開始位置' } }} />
+          <TextField size="small" type="number" label={/\.pdf$/i.test(path) ? '終了ページ' : '終了行'} value={value.end}
+            onChange={(event) => range(path, 'end', event.target.value)} disabled={Boolean(busy)}
+            slotProps={{ htmlInput: { min: 1, 'aria-label': path + ' 終了位置' } }} />
+          <Button onClick={() => toggle(path)} disabled={Boolean(busy)} size="small" aria-label={path + ' を選択から外す'}>外す</Button>
+        </div>)}
+      </div>
+      <div className="button-row"><Button variant="outlined" onClick={loadPreview} disabled={Boolean(busy)}>
+        {busy === 'preview' ? '抽出中…' : '送信内容をプレビュー'}
+      </Button></div>
+      {preview && <>
+        <div className="preview-heading"><strong>Codexに送る資料本文</strong><span>{(preview.bytes / 1024).toFixed(1)} / {limit / 1024} KiB</span></div>
+        {preview.sources.map((source) => <details className="preview-file" key={source.id}>
+          <summary>{source.path} · {source.unit === 'page' ? 'ページ' : '行'} {source.start}–{source.end} / {source.total}</summary>
+          <pre>{source.values.join(source.unit === 'page' ? '\n\n' : '\n')}</pre>
+        </details>)}
+        <FormControlLabel className="consent" control={<Checkbox checked={confirmed}
+          onChange={(event) => setConfirmed(event.target.checked)} disabled={Boolean(busy)} />}
+          label="プレビューに表示された資料とパスをCodexのサービスに送信する" />
+        <div className="button-row"><Button variant="contained" onClick={analyze} disabled={!confirmed || Boolean(busy)}>
+          {busy === 'analysis' ? '解析を開始中…' : '解析して出題案を作る'}
+        </Button><span className="muted">GPT-6 Luna · 低推論 · 標準速度</span></div>
+      </>}
+      <ErrorNotice message={error} />
+    </section>}
+  </>;
+}
+
+function AnalysisReview({ id, repoId, title, go, onBack, onRetry }) {
+  const [analysis, setAnalysis] = useState(null);
+  const [selected, setSelected] = useState([]);
+  const [name, setName] = useState(title);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let timer;
+    let alive = true;
+    async function read() {
+      try {
+        const value = await api('/analyses/' + id);
+        if (!alive) return;
+        if (value.repoId !== repoId) {
+          setError('この解析は選択中のリポジトリに属していません。');
+          return;
+        }
+        setAnalysis(value);
+        if (value.state === 'running') timer = window.setTimeout(read, 1300);
+      } catch (problem) { if (alive) setError(problem.message); }
+    }
+    void read();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [id, repoId]);
+
+  async function approve() {
+    setBusy(true); setError('');
+    try {
+      const result = analysis.setId ? { setId: analysis.setId } : await api('/analyses/' + id + '/approve', 'POST', { indexes: selected, title: name });
+      const session = await api('/sets/' + result.setId + '/start', 'POST');
+      go('/quest?session=' + session.id);
+    } catch (problem) { setError(problem.message); }
+    finally { setBusy(false); }
+  }
+
+  async function retry() {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api('/analyses/' + id + '/retry', 'POST', { confirmed: true });
+      onRetry(result.id);
+    } catch (problem) { setError(problem.message); }
+    finally { setBusy(false); }
+  }
+
+  if (error && !analysis) return <ErrorNotice message={error} />;
+  if (!analysis || analysis.state === 'running') return <section className="panel workspace-panel loading" role="status">
+    <CircularProgress size={22} /><div><h2>資料を解析しています</h2><p>完了すると、ここに根拠と出題案が表示されます。</p></div>
+  </section>;
+  if (analysis.state === 'failed') return <section className="panel workspace-panel">
+    <h2>解析を完了できませんでした</h2><ErrorNotice message={analysis.error} />
+    <div className="button-row">
+      <Button variant="contained" onClick={retry} disabled={busy}>同じ資料をCodexに再送して試す</Button>
+      <Button variant="outlined" onClick={onBack}>資料の選択に戻る</Button>
+    </div>
+    <ErrorNotice message={error} />
+  </section>;
+  const { findings, questions } = analysis.result;
+  return <>
+    <section className="panel workspace-panel">
+      <div className="workspace-heading"><div><h2>解析結果</h2><p>文書とコードから読み取れた内容と、その根拠を確認します。</p></div></div>
+      {!findings.length && <Alert severity="info">選んだ範囲から根拠を付けられる項目が見つかりませんでした。</Alert>}
+      <div className="analysis-items">{findings.map((item) => <article className="analysis-item" key={item.id}>
+        <Tone tone={item.kind === 'Discrepancy' ? 'amber' : item.kind === 'Undetermined' ? 'neutral' : 'blue'}>{findingLabels[item.kind]}</Tone>
+        <h3>{item.title}</h3><p>{item.detail}</p><Evidence evidence={item.evidence} commit={analysis.commit} />
+      </article>)}</div>
+    </section>
+    <section className="panel workspace-panel">
+      <div className="workspace-heading"><div><h2>出題案</h2><p>回答と根拠を確認し、出題してよい問題を選びます。</p></div></div>
+      {!questions.length && <Alert severity="info">資料を根拠に正答を決められる問題が見つかりませんでした。</Alert>}
+      <div className="analysis-items">{questions.map((item, index) => <article className="analysis-item" key={index}>
+        {!analysis.setId && <FormControlLabel disabled={busy} label={'問題 ' + (index + 1) + ' を出題する'}
+          control={<Checkbox checked={selected.includes(index)} onChange={(event) => setSelected((current) =>
+            event.target.checked ? [...current, index] : current.filter((value) => value !== index))} />} />}
+        <h3>{item.prompt}</h3>
+        <ol className="draft-options">{item.choices.map((choice, position) => <li className={item.correctIndex === position ? 'expected' : ''} key={choice}>
+          <span>{letters[position]}. {choice}</span>{item.correctIndex === position && <strong>資料の回答</strong>}
+        </li>)}</ol>
+        <p>{item.explanation}</p><Evidence evidence={item.evidence} commit={analysis.commit} />
+      </article>)}</div>
+      {analysis.setId ? <Button variant="contained" onClick={approve} disabled={busy}>承認済みのQuestを開く</Button>
+        : questions.length > 0 && <div className="approve-row">
+          <TextField label="Quest名" value={name} onChange={(event) => setName(event.target.value)} slotProps={{ htmlInput: { maxLength: 100 } }} />
+          <Button variant="contained" onClick={approve} disabled={busy || !name.trim() || !selected.length}>承認してQuestを始める</Button>
+        </div>}
+      <ErrorNotice message={error} />
+    </section>
+  </>;
+}
