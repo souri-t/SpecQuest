@@ -2,14 +2,21 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, TextField } from '@mui/material';
 import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
-import type { Discovery, DiscoveryFeedbackType, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
+import { discoveryPriorities } from '../shared/contracts';
+import type { Discovery, DiscoveryFeedbackType, DiscoveryPriority, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
 import { DiagramFigure } from './Diagrams';
+
+type PrioritySelection = DiscoveryPriority | 'unset';
+const priorityLabels: Record<PrioritySelection, string> = { High: '高', Medium: '中', Low: '低', unset: '未設定' };
+const priorityOrder = [...discoveryPriorities, null];
 
 export function Discoveries({ go }: { go: Navigate }) {
   const [items, setItems] = useState<Discovery[] | null>(null);
   const [error, setError] = useState('');
   const [type, setType] = useState<DiscoveryFeedbackType | ''>('');
   const [status, setStatus] = useState<DiscoveryStatus | ''>('');
+  const [priority, setPriority] = useState<PrioritySelection | 'all'>('all');
+  const [sort, setSort] = useState<'newest' | 'priority'>('newest');
   const [detail, setDetail] = useState<Discovery | null>(null);
   useEffect(() => {
     let alive = true;
@@ -17,7 +24,11 @@ export function Discoveries({ go }: { go: Navigate }) {
       .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
   }, []);
-  const visible = (items ?? []).filter((item) => (!type || item.type === type) && (!status || item.status === status));
+  const visible = (items ?? []).filter((item) => (!type || item.type === type) && (!status || item.status === status) &&
+    (priority === 'all' || (item.priority ?? 'unset') === priority));
+  if (sort === 'priority') {
+    visible.sort((first, second) => priorityOrder.indexOf(first.priority) - priorityOrder.indexOf(second.priority));
+  }
 
   return <>
     <Heading label="Discovery Log" title="発見事項台帳" description="Questで見つけた認識差異や違和感を確認し、対応を記録します。" />
@@ -42,16 +53,26 @@ export function Discoveries({ go }: { go: Navigate }) {
             <MenuItem value="">すべての対応状況</MenuItem>
             {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>
+          <TextField select label="優先度" value={priority} onChange={(event) => setPriority(event.target.value as PrioritySelection | 'all')}>
+            <MenuItem value="all">すべての優先度</MenuItem>
+            {discoveryPriorities.map((value) => <MenuItem key={value} value={value}>{priorityLabels[value]}</MenuItem>)}
+            <MenuItem value="unset">{priorityLabels.unset}</MenuItem>
+          </TextField>
+          <TextField select label="並べ替え" value={sort} onChange={(event) => setSort(event.target.value as 'newest' | 'priority')}>
+            <MenuItem value="newest">新しい順</MenuItem>
+            <MenuItem value="priority">優先度が高い順</MenuItem>
+          </TextField>
         </div>
         {!visible.length && <div className="empty-state inline-empty">
           <span className="tile-icon"><Icon name="log" size={25} /></span>
           <h3>{items.length ? '条件に合う発見事項がありません' : '発見事項はまだありません'}</h3>
-          <p>{items.length ? '種別や対応状況の条件を変えてください。' : 'Questの回答後に、認識差異や違和感を保存するとここに表示されます。'}</p>
+          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questの回答後に、認識差異や違和感を保存するとここに表示されます。'}</p>
           {!items.length && <Button variant="outlined" onClick={() => go('/quest')}>Questを開く</Button>}
         </div>}
         {visible.map((item) => <button type="button" className="log-row" onClick={() => setDetail(item)} key={item.id}>
           <div className="log-row-main"><div className="log-row-meta">
             <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
+            <Tone tone={item.priority === 'High' ? 'amber' : 'neutral'}>優先度 {priorityLabels[item.priority ?? 'unset']}</Tone>
             <span>{item.title}</span><span>{dateLabel(item.createdAt)}</span></div>
           <strong>{item.question.prompt}</strong>
           <span className="log-comment">{item.recognition || item.detail || 'コメントなし'}</span></div>
@@ -69,6 +90,7 @@ export function Discoveries({ go }: { go: Navigate }) {
 
 function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: () => void; onSave: (item: Discovery) => void }) {
   const [status, setStatus] = useState(item.status);
+  const [priority, setPriority] = useState<PrioritySelection>(item.priority ?? 'unset');
   const [cause, setCause] = useState<ResolutionCause | ''>(item.cause ?? '');
   const [note, setNote] = useState(item.resolutionNote ?? '');
   const [busy, setBusy] = useState(false);
@@ -77,7 +99,12 @@ function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true); setError('');
-    try { onSave(await api<Discovery>('/discoveries/' + item.id, 'PATCH', { status, cause, resolutionNote: note })); }
+    const nextPriority = priority === 'unset' ? null : priority;
+    try {
+      onSave(await api<Discovery>('/discoveries/' + item.id, 'PATCH', {
+        status, cause, resolutionNote: note, priority: nextPriority === item.priority ? undefined : nextPriority,
+      }));
+    }
     catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
@@ -102,6 +129,10 @@ function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: 
         <div className="form-stack">
           <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus)}>
             {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
+          </TextField>
+          <TextField select label="優先度" value={priority} onChange={(event) => setPriority(event.target.value as PrioritySelection)}>
+            <MenuItem value="unset">{priorityLabels.unset}</MenuItem>
+            {discoveryPriorities.map((value) => <MenuItem key={value} value={value}>{priorityLabels[value]}</MenuItem>)}
           </TextField>
           <TextField select label="原因" value={cause} onChange={(event) => setCause(event.target.value as ResolutionCause | '')} required={status === 'Resolved'}>
             <MenuItem value="">未確定</MenuItem>

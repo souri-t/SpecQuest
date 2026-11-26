@@ -235,18 +235,31 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   assert.equal((await request<Branches>(path + '/branches')).branches[0].commit, updated);
   const items = await request<Discovery[]>('/discoveries');
   assert.equal(items.length, 1);
+  assert.equal(items[0].priority, null);
   assert.equal(items[0].origin.commit, commit);
   assert.equal(items[0].detail, feedback.detail);
   assert.deepEqual(items[0].question.diagram, plantUmlDiagram);
   assert.match(items[0].question.evidence[0].quote, /できません/);
   const discovery = '/discoveries/' + items[0].id;
+  await request(discovery, 'PATCH', { status: 'Pending', priority: 'Urgent' }, 400);
+  const prioritized = await request<Discovery>(discovery, 'PATCH', { status: 'Pending', priority: 'High' });
+  assert.equal(prioritized.priority, 'High');
+  assert.equal(prioritized.status, 'Pending');
   await request(discovery, 'PATCH', { status: 'Resolved' }, 400);
-  assert.equal((await request<Discovery>(discovery, 'PATCH', { status: 'Resolved', cause: 'ImplementationMismatch',
-    resolutionNote: '実装を仕様に合わせました。' })).status, 'Resolved');
+  const resolution = { status: 'Resolved', cause: 'ImplementationMismatch', resolutionNote: '実装を仕様に合わせました。' };
+  const resolved = await request<Discovery>(discovery, 'PATCH', resolution);
+  assert.equal(resolved.status, 'Resolved');
+  assert.equal(resolved.priority, 'High');
 
   const reopened = makeApp({ dataDir });
-  try { assert.equal(reopened.store.discoveries(defaultProjectId)[0].status, 'Resolved'); }
-  finally { reopened.store.db.close(); }
+  try {
+    const [saved] = reopened.store.discoveries(defaultProjectId);
+    assert.equal(saved.status, 'Resolved');
+    assert.equal(saved.priority, 'High');
+  } finally { reopened.store.db.close(); }
+  const cleared = await request<Discovery>(discovery, 'PATCH', { ...resolution, priority: null });
+  assert.equal(cleared.priority, null);
+  assert.equal(cleared.resolutionNote, resolution.resolutionNote);
 
   const project = await request<Project>('/projects', 'POST', { name: '注文運用' }, 201);
   assert.equal(project.repositoryCount, 0);
@@ -354,7 +367,9 @@ test('existing SQLite repositories, analyses, sessions and discoveries migrate t
     assert.equal(store.repository('legacy-repo', defaultProjectId).defaultBranch, 'main');
     assert.equal(store.analysis('legacy-analysis', defaultProjectId).setId, 'legacy-set');
     assert.equal(store.session('legacy-session', defaultProjectId).reflections[0].comment, '既存コメント');
-    assert.equal(store.discoveries(defaultProjectId)[0].id, 'legacy-discovery');
+    const [discovery] = store.discoveries(defaultProjectId);
+    assert.equal(discovery.id, 'legacy-discovery');
+    assert.equal(discovery.priority, null);
     const other = store.saveProject({ name: '別のプロジェクト' });
     assert.deepEqual(store.sets(other.id), []);
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);

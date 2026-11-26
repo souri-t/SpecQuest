@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { requireThat, missing, cleaned, fields, includes } from './common.js';
 import { sampleSetId, sampleSessionId, sampleQuestions } from './sample.js';
 import { readDiagram } from './diagram.js';
-import { feedbackTypes, statuses, causes, defaultProjectId } from '../shared/contracts.js';
+import { feedbackTypes, statuses, discoveryPriorities, causes, defaultProjectId } from '../shared/contracts.js';
 import type {
   Analysis, AnalysisJob, AnalysisResult, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
   Diagram, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
@@ -31,6 +31,7 @@ const repositoryColumns = `(
 )`;
 const projectSelect = `SELECT projects.*, (SELECT count(*) FROM repositories
   WHERE repositories.projectId = projects.id) AS repositoryCount FROM projects`;
+const discoveryPriorityColumn = "priority TEXT CHECK (priority IN ('High', 'Medium', 'Low'))";
 
 export class Store {
   readonly db: DatabaseSync;
@@ -79,7 +80,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS discoveries (
         id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, questionId TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'Pending', cause TEXT, resolutionNote TEXT NOT NULL DEFAULT '',
-        createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+        createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, ${discoveryPriorityColumn},
         UNIQUE (sessionId, questionId),
         FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId)
       );
@@ -87,6 +88,9 @@ export class Store {
     this.db.prepare("UPDATE analyses SET state = 'failed', error = ? WHERE state = 'running'")
       .run('起動し直したため、前回の解析は中断されました。');
     this.transaction(() => {
+      if (!this.db.prepare('PRAGMA table_info(discoveries)').all().some(({ name }) => name === 'priority')) {
+        this.db.exec(`ALTER TABLE discoveries ADD COLUMN ${discoveryPriorityColumn}`);
+      }
       const seeded = this.db.prepare(`INSERT OR IGNORE INTO quest_sets
         (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, null, ?, ?)`)
         .run(sampleSetId, '注文管理システム', JSON.stringify({ kind: 'sample', name: '注文管理サンプル', commit: null }),
@@ -397,13 +401,16 @@ export class Store {
   updateDiscovery(id: string, rawInput: unknown, projectId: string) {
     const input = fields(rawInput);
     const status = input.status;
+    const priority = input.priority;
     const cause = input.cause || null;
     const note = cleaned(input.resolutionNote ?? '', 2500);
     requireThat(includes(statuses, status) && (cause === null || includes(causes, cause)), '対応状況と原因を確認してください。');
+    requireThat(priority == null || includes(discoveryPriorities, priority), '優先度を確認してください。');
     requireThat(status !== 'Resolved' || (cause && note), '解消するには原因と対応メモを入力してください。');
-    const result = this.db.prepare(`UPDATE discoveries SET status = ?, cause = ?, resolutionNote = ?, updatedAt = ?
+    const result = this.db.prepare(`UPDATE discoveries SET status = ?, cause = ?, resolutionNote = ?, updatedAt = ?,
+      priority = CASE WHEN ? THEN ? ELSE priority END
       WHERE id = ? AND sessionId IN (SELECT sessions.id FROM sessions JOIN quest_sets ON quest_sets.id = sessions.setId
-        WHERE quest_sets.projectId = ?)`).run(status, cause, note, now(), id, projectId);
+        WHERE quest_sets.projectId = ?)`).run(status, cause, note, now(), Number(priority !== undefined), priority ?? null, id, projectId);
     if (!result.changes) throw missing('発見事項が見つかりません。');
     const row = this.discoveryRows(id).get(projectId, id) as DiscoveryRow | undefined;
     if (!row) throw missing('発見事項が見つかりません。');

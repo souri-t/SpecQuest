@@ -4,6 +4,8 @@ export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' 
 
 export const statuses = ['Pending', 'Investigating', 'Resolved'] as const;
 export type DiscoveryStatus = typeof statuses[number];
+export const discoveryPriorities = ['High', 'Medium', 'Low'] as const;
+export type DiscoveryPriority = typeof discoveryPriorities[number];
 export const causes = ['SpecificationError', 'Misunderstanding', 'MissingSpecification', 'Ambiguity', 'ImplementationMismatch', 'QuestionError', 'Other'] as const;
 export type ResolutionCause = typeof causes[number];
 export const findingKinds = ['Documented', 'Implemented', 'Discrepancy', 'Undetermined'] as const;
@@ -176,6 +178,7 @@ export interface Discovery {
   questionId: string;
   type: DiscoveryFeedbackType;
   status: DiscoveryStatus;
+  priority: DiscoveryPriority | null;
   cause: ResolutionCause | null;
   resolutionNote: string;
   createdAt: string;
