@@ -139,17 +139,18 @@ export async function listTree(root: string, repoId: string, requestedCommit: un
 
 async function readSource(root: string, repoId: string, file: GitFile): Promise<ExtractedSource> {
   const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit });
+  const env = { PATH: process.env.PATH, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TMPDIR: process.env.TMPDIR };
   try {
     const digest = createHash('sha256').update(buffer).digest('hex');
     if (/\.pdf$/i.test(file.path)) {
-      const text = await run('pdftotext', ['-enc', 'UTF-8', '-layout', '-', '-'], { input: buffer, maxBytes: fileLimit, timeout: 20000 });
+      const text = await run('pdftotext', ['-enc', 'UTF-8', '-layout', '-', '-'], { env, input: buffer, maxBytes: fileLimit, timeout: 20000 });
       const pages = text.toString('utf8').replace(/\f$/, '').split('\f').map(normalizeText);
       requireThat(pages.some((page) => page.trim()), 'PDFからテキストを抽出できません。画像のみのPDFは対象外です。', 422);
       return { path: file.path, kind: file.kind, unit: 'page', values: pages, digest };
     }
     const text = /\.docx$/i.test(file.path)
       ? await run(process.execPath, ['--max-old-space-size=96', docxReader], {
-        input: buffer, maxBytes: fileLimit, timeout: 12000,
+        env, input: buffer, maxBytes: fileLimit, timeout: 12000,
       })
       : buffer;
     const content = normalizeText(new TextDecoder('utf-8', { fatal: true }).decode(text));

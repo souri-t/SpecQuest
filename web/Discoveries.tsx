@@ -5,6 +5,7 @@ import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, findi
 import { discoveryPriorities } from '../shared/contracts';
 import type { Discovery, DiscoveryFeedbackType, DiscoveryPriority, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
 import { DiagramFigure } from './Diagrams';
+import { DiscoveryIssueDialog } from './Issues';
 
 type PrioritySelection = DiscoveryPriority | 'unset';
 const priorityLabels: Record<PrioritySelection, string> = { High: '高', Medium: '中', Low: '低', unset: '未設定' };
@@ -81,20 +82,23 @@ export function Discoveries({ go }: { go: Navigate }) {
         </button>)}
       </section>
     </>}
-    {detail && <DiscoveryDialog item={detail} onClose={() => setDetail(null)} onSave={(result) => {
+    {detail && <DiscoveryDialog item={detail} onClose={() => setDetail(null)} onSettings={(id) => go('/repositories?repo=' + id)} onSave={(result) => {
       setItems((current) => current?.map((item) => item.id === result.id ? result : item) ?? null);
       setDetail(null);
     }} />}
   </>;
 }
 
-function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: () => void; onSave: (item: Discovery) => void }) {
+function DiscoveryDialog({ item, onClose, onSave, onSettings }: {
+  item: Discovery; onClose: () => void; onSave: (item: Discovery) => void; onSettings: (id: string) => void;
+}) {
   const [status, setStatus] = useState(item.status);
   const [priority, setPriority] = useState<PrioritySelection>(item.priority ?? 'unset');
   const [cause, setCause] = useState<ResolutionCause | ''>(item.cause ?? '');
   const [note, setNote] = useState(item.resolutionNote ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [issue, setIssue] = useState(false);
   const question = item.question;
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -109,7 +113,7 @@ function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: 
     finally { setBusy(false); }
   }
 
-  return <Dialog open onClose={() => !busy && onClose()} fullWidth maxWidth="sm" aria-labelledby="discovery-title">
+  return <><Dialog open onClose={() => !busy && onClose()} fullWidth maxWidth="sm" aria-labelledby="discovery-title">
     <form onSubmit={save}>
       <DialogTitle id="discovery-title">発見事項の詳細</DialogTitle>
       <DialogContent>
@@ -127,6 +131,8 @@ function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: 
           </dl>
         </div>
         <div className="form-stack">
+          <div className="button-row"><Button variant="outlined" type="button" disabled={busy}
+            onClick={() => setIssue(true)}>Issueに書き込む</Button></div>
           <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus)}>
             {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>
@@ -146,5 +152,7 @@ function DiscoveryDialog({ item, onClose, onSave }: { item: Discovery; onClose: 
       <DialogActions><Button onClick={onClose} disabled={busy}>閉じる</Button>
         <Button type="submit" variant="contained" disabled={busy || (status === 'Resolved' && (!cause || !note.trim()))}>対応を保存</Button></DialogActions>
     </form>
-  </Dialog>;
+  </Dialog>
+    {issue && <DiscoveryIssueDialog item={item} onClose={() => setIssue(false)} onSettings={onSettings} />}
+  </>;
 }

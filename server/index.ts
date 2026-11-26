@@ -6,7 +6,8 @@ import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
-import { generate } from './analysis.js';
+import { generate, generateIssueDraft } from './analysis.js';
+import { Issues } from './issues.js';
 import { normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources } from './git.js';
 import { defaultProjectId } from '../shared/contracts.js';
 import type { AnalysisJob, AnalysisResult, Repository, SelectedSource } from '../shared/contracts.js';
@@ -15,13 +16,16 @@ import { readDiagram, renderPlantUml } from './diagram.js';
 interface AppOptions {
   dataDir: string;
   generateAnalysis?: (sources: SelectedSource[]) => Promise<AnalysisResult>;
+  draftIssue?: typeof generateIssueDraft;
+  issueFetch?: typeof fetch;
 }
 
-export function makeApp({ dataDir, generateAnalysis = generate }: AppOptions) {
+export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = generateIssueDraft, issueFetch }: AppOptions) {
   mkdirSync(dataDir, { recursive: true });
   const gitRoot = join(dataDir, 'git');
   mkdirSync(gitRoot, { recursive: true });
   const store = new Store(join(dataDir, 'specquest.sqlite'));
+  const issues = new Issues(store, issueFetch);
   const app = express();
   const refreshes = new Set<string>();
   let analyzing = false;
@@ -76,6 +80,8 @@ export function makeApp({ dataDir, generateAnalysis = generate }: AppOptions) {
   }
 
   app.get('/api/repositories', (req, res) => res.json(store.repositories(projectId(req))));
+  app.get('/api/repositories/:id/issue-settings', (req, res) => res.json(issues.repositorySettings(repositoryFrom(req))));
+  app.put('/api/repositories/:id/issue-settings', (req, res) => res.json(issues.configure(repositoryFrom(req), req.body)));
 
   async function sync(repo: Pick<Repository, 'id' | 'url'>, rawBody: unknown, activeProject: string) {
     const body = fields(rawBody);
@@ -176,6 +182,30 @@ export function makeApp({ dataDir, generateAnalysis = generate }: AppOptions) {
   });
   app.get('/api/discoveries', (req, res) => res.json(store.discoveries(projectId(req))));
   app.patch('/api/discoveries/:id', (req, res) => res.json(store.updateDiscovery(req.params.id, req.body, projectId(req))));
+  app.get('/api/discoveries/:id/issue', (req, res) => {
+    const project = projectId(req);
+    res.json(issues.status(store.discovery(req.params.id, project), project));
+  });
+  app.post('/api/discoveries/:id/issue/draft', async (req, res) => {
+    const item = store.discovery(req.params.id, projectId(req));
+    requireThat(req.body?.confirmed === true, 'Codexへの送信内容を確認してください。');
+    requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
+    analyzing = true;
+    try {
+      res.json(await draftIssue(item));
+    } finally {
+      analyzing = false;
+    }
+  });
+  app.post('/api/discoveries/:id/issue', async (req, res) => {
+    const project = projectId(req);
+    requireThat(req.body?.confirmed === true, 'Issueの投稿先と本文を確認してください。');
+    res.json(await issues.post(store.discovery(req.params.id, project), project, req.body));
+  });
+  app.post('/api/discoveries/:id/issue/reconcile', async (req, res) => {
+    const project = projectId(req);
+    res.json(await issues.reconcile(store.discovery(req.params.id, project), project, req.body));
+  });
   app.use('/api', (_req, res) => res.status(404).json({ error: '操作が見つかりません。' }));
 
   const dist = fileURLToPath(new URL('../../dist', import.meta.url));

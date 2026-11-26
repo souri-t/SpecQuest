@@ -4,7 +4,7 @@ Gitリポジトリの仕様書とソースコードから4択のQuestを作り�
 
 ## 起動
 
-Docker EngineとDocker Composeがある環境で、このディレクトリから起動します。
+Docker EngineとDocker Compose 2.24以降がある環境で、このディレクトリから起動します。
 
 ```sh
 docker compose up --build -d
@@ -49,7 +49,16 @@ docker compose exec app codex login status
 
 端末に表示された手順で認証します。必要に応じて、ChatGPTアカウントまたはワークスペースの設定で[デバイスコードによるログイン](https://learn.chatgpt.com/docs/auth?surface=cli)を有効にします。
 
-GPT-6 Lunaを推論 `low`、標準速度で使用します。認証の有効性やモデルの利用枠は、ログインしたアカウントに従います。プレビューで確認した資料だけをユーザー操作でCodexに送ります。
+GPT-6 Lunaを推論 `low`、標準速度で使用します。認証の有効性やモデルの利用枠は、ログインしたアカウントに従います。資料のプレビューから解析を開始したときや、Discovery Logで下書き生成を選んだときに、対象の内容をCodexに送ります。
+
+## Discovery LogからIssueに投稿する
+
+GitHub、GitLab、GiteaのIssueに対応します。リポジトリを選び、「Issue連携設定」でサービスを指定します。自社ホストでAPIが標準のパスと異なる場合は、同じホストのHTTPS APIベースURLを入力します。たとえばサブパス上のGitLabでは `https://git.example/team-tools/api/v4` を指定できます。
+
+1. 対象リポジトリのIssueに書き込めるトークンを、リポジトリごとにサーバーの環境変数へ設定します。変数名は `SPECQUEST_ISSUE_TOKEN_` で始めます。Docker Composeでは、このディレクトリの `.env.issues` に `SPECQUEST_ISSUE_TOKEN_TEAM_REPO=...` の形式で設定し、`docker compose up --build -d` で反映します。ローカル実行では `node --env-file=.env.issues build/server/index.js` でも読み込めます。
+2. 「Issue連携設定」に変数名を入力して保存します。SQLiteには接続設定と変数名が保存され、トークン値はサーバー環境から読み込みます。Git取得時の読み取り用トークンとCodexのログインは、それぞれの用途で使います。
+3. Discovery Logで発見事項を開き、「Issueに書き込む」を選びます。下書きを編集するか、Codexに発見事項と根拠を送って下書きを作ります。接続やキーが未設定でも下書きはコピーできます。
+4. 投稿先と本文を確認し、「Issueを作成」または「コメントを投稿」を押します。既存Issueへの追記では、表示されたリポジトリ内のIssue番号を指定します。投稿後は発見事項からIssueを開けます。通信が途切れたときは「投稿結果を確認」で、作成済みのIssueやコメントを探せます。
 
 ## 開発と検証
 

@@ -6,7 +6,7 @@ import { readDiagram } from './diagram.js';
 import { feedbackTypes, statuses, discoveryPriorities, causes, defaultProjectId } from '../shared/contracts.js';
 import type {
   Analysis, AnalysisJob, AnalysisResult, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
-  Diagram, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
+  Diagram, IssueConnection, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
 } from '../shared/contracts.js';
 
 const now = () => new Date().toISOString();
@@ -84,6 +84,17 @@ export class Store {
         UNIQUE (sessionId, questionId),
         FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId)
       );
+      CREATE TABLE IF NOT EXISTS issue_connections (
+        repoId TEXT PRIMARY KEY REFERENCES repositories(id), config TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS issue_publications (
+        id TEXT PRIMARY KEY, discoveryId TEXT NOT NULL REFERENCES discoveries(id), connectionId TEXT NOT NULL,
+        payloadHash TEXT NOT NULL, targetNumber INTEGER, number INTEGER, url TEXT,
+        abandoned INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS issue_publications_discovery ON issue_publications(discoveryId);
+      CREATE UNIQUE INDEX IF NOT EXISTS issue_publications_pending ON issue_publications(discoveryId)
+        WHERE url IS NULL AND abandoned = 0;
     `);
     this.db.prepare("UPDATE analyses SET state = 'failed', error = ? WHERE state = 'running'")
       .run('起動し直したため、前回の解析は中断されました。');
@@ -203,6 +214,20 @@ export class Store {
       ON CONFLICT(id) DO UPDATE SET defaultBranch = excluded.defaultBranch, updatedAt = excluded.updatedAt`)
       .run(repo.id, projectId, repo.url, defaultBranch, now());
     return this.repository(repo.id, projectId);
+  }
+
+  issueConnection(repoId: string): IssueConnection | null {
+    const row = this.db.prepare('SELECT config FROM issue_connections WHERE repoId = ?').get(repoId);
+    return typeof row?.config === 'string' ? parse<IssueConnection>(row.config) : null;
+  }
+
+  saveIssueConnection(repoId: string, connection: IssueConnection | null) {
+    if (!connection) {
+      this.db.prepare('DELETE FROM issue_connections WHERE repoId = ?').run(repoId);
+      return;
+    }
+    this.db.prepare(`INSERT INTO issue_connections (repoId, config) VALUES (?, ?)
+      ON CONFLICT(repoId) DO UPDATE SET config = excluded.config`).run(repoId, JSON.stringify(connection));
   }
 
   findAnalysis(repoId: string, fingerprint: string): AnalysisJob | undefined {
@@ -398,6 +423,12 @@ export class Store {
     return rows.map(this.formatDiscovery);
   }
 
+  discovery(id: string, projectId: string) {
+    const row = this.discoveryRows(id).get(projectId, id) as DiscoveryRow | undefined;
+    if (!row) throw missing('発見事項が見つかりません。');
+    return this.formatDiscovery(row);
+  }
+
   updateDiscovery(id: string, rawInput: unknown, projectId: string) {
     const input = fields(rawInput);
     const status = input.status;
@@ -412,9 +443,7 @@ export class Store {
       WHERE id = ? AND sessionId IN (SELECT sessions.id FROM sessions JOIN quest_sets ON quest_sets.id = sessions.setId
         WHERE quest_sets.projectId = ?)`).run(status, cause, note, now(), Number(priority !== undefined), priority ?? null, id, projectId);
     if (!result.changes) throw missing('発見事項が見つかりません。');
-    const row = this.discoveryRows(id).get(projectId, id) as DiscoveryRow | undefined;
-    if (!row) throw missing('発見事項が見つかりません。');
-    return this.formatDiscovery(row);
+    return this.discovery(id, projectId);
   }
 
   private discoveryRows(id?: string) {

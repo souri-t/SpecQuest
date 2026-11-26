@@ -114,6 +114,28 @@ export interface Repository {
   defaultBranch: string;
   updatedAt: string;
 }
+export const issueProviders = ['github', 'gitlab', 'gitea'] as const;
+export type IssueProvider = typeof issueProviders[number];
+export interface IssueConnection {
+  provider: IssueProvider;
+  apiBase: string;
+  projectPath: string;
+  tokenEnv: string;
+}
+export interface IssueSettings {
+  connection: IssueConnection | null;
+  tokenAvailable: boolean;
+}
+export interface IssueDraft { title: string; body: string }
+export interface IssueLink { number: number; url: string }
+export interface DiscoveryIssues {
+  repository: Repository | null;
+  settings: IssueSettings;
+  connectionId: string | null;
+  link: IssueLink | null;
+  linkedToCurrentConnection: boolean;
+  pending: boolean;
+}
 export interface Branch { name: string; commit: string }
 export interface Branches { defaultBranch: string; branches: Branch[] }
 export interface CommitEntry { commit: string; subject: string }

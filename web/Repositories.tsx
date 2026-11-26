@@ -4,6 +4,7 @@ import { Alert, Button, Checkbox, CircularProgress, Dialog, DialogActions, Dialo
   FormControlLabel, MenuItem, TextField } from '@mui/material';
 import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, kindLabels, letters, Tone } from './ui';
 import { DiagramEditor, DiagramFigure } from './Diagrams';
+import { RepositoryIssueSettings } from './Issues';
 import { renderDiagramImage } from './diagram-image';
 import type {
   Analysis, AnalysisJob, AnalysisSummary, Branch, Branches, CommitEntry, Diagram, Navigate, Preview, QuestSetReference,
@@ -118,6 +119,7 @@ function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }
   const [tree, setTree] = useState<SourceTree | null>(null);
   const [analyses, setAnalyses] = useState<AnalysisSummary[] | null>(null);
   const [error, setError] = useState('');
+  const [issueSettings, setIssueSettings] = useState(false);
   const base = '/repositories/' + repo.id;
   const head = branches.find((item) => item.name === branch)?.commit;
 
@@ -158,7 +160,10 @@ function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }
     <section className="panel workspace-panel">
       <div className="workspace-heading">
         <div><h2>{displayName(repo.url)}</h2><p className="breakable">{repo.url}</p></div>
-        <Button variant="outlined" size="small" startIcon={<Icon name="refresh" size={17} />} onClick={onRefresh}>Gitを更新</Button>
+        <div className="button-row">
+          <Button variant="outlined" size="small" onClick={() => setIssueSettings(true)}>Issue連携設定</Button>
+          <Button variant="outlined" size="small" startIcon={<Icon name="refresh" size={17} />} onClick={onRefresh}>Gitを更新</Button>
+        </div>
       </div>
       {analysisId ? <Button size="small" startIcon={<Icon name="back" size={16} />} onClick={() => selectAnalysis(null)}>資料の選択に戻る</Button> :
         <><div className="revision-fields">
@@ -198,6 +203,7 @@ function RepositoryWorkspace({ repo, analysisId, selectAnalysis, go, onRefresh }
         </button>)}
       </section>}
     </>}
+    {issueSettings && <RepositoryIssueSettings repo={repo} onClose={() => setIssueSettings(false)} />}
   </div>;
 }
 
