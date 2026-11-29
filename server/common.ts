@@ -1,8 +1,6 @@
 import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 
-export const analysisLimit = 48 * 1024;
-
 export class Problem extends Error {
   constructor(readonly status: number, message: string) {
     super(message);

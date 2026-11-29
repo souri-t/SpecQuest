@@ -32,6 +32,7 @@ const repositoryColumns = `(
 const projectSelect = `SELECT projects.*, (SELECT count(*) FROM repositories
   WHERE repositories.projectId = projects.id) AS repositoryCount FROM projects`;
 const discoveryPriorityColumn = "priority TEXT CHECK (priority IN ('High', 'Medium', 'Low'))";
+const defaultSourceExclusions = ['.gitignore', 'package-lock.json', '*.log', 'docs/internal.md', 'src/generated/'];
 
 export class Store {
   readonly db: DatabaseSync;
@@ -87,6 +88,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS issue_connections (
         repoId TEXT PRIMARY KEY REFERENCES repositories(id), config TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS project_source_exclusions (
+        projectId TEXT PRIMARY KEY REFERENCES projects(id), rules TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS issue_publications (
         id TEXT PRIMARY KEY, discoveryId TEXT NOT NULL REFERENCES discoveries(id), connectionId TEXT NOT NULL,
         payloadHash TEXT NOT NULL, targetNumber INTEGER, number INTEGER, url TEXT,
@@ -99,6 +103,7 @@ export class Store {
     this.db.prepare("UPDATE analyses SET state = 'failed', error = ? WHERE state = 'running'")
       .run('起動し直したため、前回の解析は中断されました。');
     this.transaction(() => {
+      this.migrateSourceExclusions();
       if (!this.db.prepare('PRAGMA table_info(discoveries)').all().some(({ name }) => name === 'priority')) {
         this.db.exec(`ALTER TABLE discoveries ADD COLUMN ${discoveryPriorityColumn}`);
       }
@@ -151,6 +156,21 @@ export class Store {
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON');
     }
+  }
+
+  private migrateSourceExclusions() {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'source_exclusions'").get()) return;
+    const rows = this.db.prepare(`SELECT repositories.projectId, source_exclusions.rules FROM source_exclusions
+      JOIN repositories ON repositories.id = source_exclusions.repoId
+      WHERE NOT EXISTS (SELECT 1 FROM project_source_exclusions WHERE projectId = repositories.projectId)
+      ORDER BY repositories.id`).all() as { projectId: string; rules: string }[];
+    const projects = new Map<string, Set<string>>();
+    for (const { projectId, rules } of rows) {
+      const merged = projects.get(projectId) ?? new Set<string>();
+      for (const rule of parse<string[]>(rules)) merged.add(rule);
+      projects.set(projectId, merged);
+    }
+    for (const [projectId, rules] of projects) this.saveSourceExclusions(projectId, [...rules]);
   }
 
   transaction<T>(work: () => T): T {
@@ -214,6 +234,16 @@ export class Store {
       ON CONFLICT(id) DO UPDATE SET defaultBranch = excluded.defaultBranch, updatedAt = excluded.updatedAt`)
       .run(repo.id, projectId, repo.url, defaultBranch, now());
     return this.repository(repo.id, projectId);
+  }
+
+  sourceExclusions(projectId: string): string[] {
+    const row = this.db.prepare('SELECT rules FROM project_source_exclusions WHERE projectId = ?').get(projectId);
+    return typeof row?.rules === 'string' ? parse<string[]>(row.rules) : [...defaultSourceExclusions];
+  }
+
+  saveSourceExclusions(projectId: string, rules: string[]) {
+    this.db.prepare(`INSERT INTO project_source_exclusions (projectId, rules) VALUES (?, ?)
+      ON CONFLICT(projectId) DO UPDATE SET rules = excluded.rules`).run(projectId, JSON.stringify(rules));
   }
 
   issueConnection(repoId: string): IssueConnection | null {

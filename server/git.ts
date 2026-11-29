@@ -2,7 +2,7 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { run, cleaned, Problem, requireThat, analysisLimit, fields } from './common.js';
+import { run, cleaned, Problem, requireThat, fields } from './common.js';
 import type { CommandOptions } from './common.js';
 import type { Repository, SourceFile, SourceKind, SourceTree, Preview, SelectedSource, Branch, CommitEntry } from '../shared/contracts.js';
 
@@ -10,6 +10,7 @@ const askpass = fileURLToPath(new URL('../../server/git-askpass.sh', import.meta
 const docxReader = fileURLToPath(new URL('./read-docx.js', import.meta.url));
 const gitFlags = ['-c', 'credential.helper=', '-c', 'http.followRedirects=false', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', '-c', 'gc.auto=0'];
 const fileLimit = 8 * 1024 * 1024;
+const customExclusionReason = '解析対象の除外設定に一致';
 const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
 const formats: [SourceKind, RegExp][] = [
   ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx|puml|plantuml|mmd|mermaid)$/i],
@@ -37,6 +38,38 @@ export function classify(path: string): SourceKind | null {
   if (/^(readme|license|changelog|contributing)$/i.test(name)) return 'document';
   if (/^(dockerfile(?:\..+)?|containerfile|makefile|gemfile|procfile|\.gitignore|\.editorconfig)$/i.test(name)) return 'config';
   return formats.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
+}
+
+export function readSourceExclusions(value: unknown): string[] {
+  requireThat(Array.isArray(value) && value.length <= 100, '除外ルールは100件まで入力できます。');
+  const rules = value.map((raw: unknown) => {
+    const rule = cleaned(raw, 1024);
+    const segments = rule.replace(/\/$/, '').split('/');
+    const validPath = !/[\\*?\[\]]/.test(rule)
+      && segments.every((segment) => segment && segment !== '.' && segment !== '..');
+    requireThat(!/[\x00-\x1f\x7f]/.test(rule) && (validPath || /^\*\.[^./\\*?\[\]]+(?:\.[^./\\*?\[\]]+)*$/.test(rule)),
+      '除外ルールにはファイル名、拡張子（*.json）、リポジトリ内のパス、または末尾が / のフォルダを指定してください。');
+    return rule;
+  });
+  return [...new Set(rules)];
+}
+
+function sourceExclusionMatcher(rules: readonly string[]) {
+  const names = new Set(rules.filter((rule) => !rule.includes('/') && !rule.startsWith('*.')));
+  const paths = new Set(rules.filter((rule) => rule.includes('/') && !rule.endsWith('/')));
+  const directories = rules.filter((rule) => rule.endsWith('/'));
+  const extensions = rules.filter((rule) => rule.startsWith('*.')).map((rule) => rule.slice(1).toLowerCase());
+  return (path: string) => {
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    return names.has(name) || paths.has(path) || directories.some((directory) => path.startsWith(directory)) ||
+      extensions.some((extension) => name.toLowerCase().endsWith(extension));
+  };
+}
+
+export function requireIncludedSources(sources: readonly { path: string }[], rules: readonly string[]) {
+  const isExcluded = sourceExclusionMatcher(rules);
+  const excluded = sources.find(({ path }) => isExcluded(path));
+  if (excluded) throw new Problem(422, '「' + excluded.path + '」は解析対象の除外設定の対象です。資料を選び直してください。');
 }
 
 function git(args: string[], options: CommandOptions & { credentials?: GitCredentials } = {}) {
@@ -110,7 +143,7 @@ async function verifyCommit(root: string, repoId: string, commit: unknown): Prom
   }
 }
 
-export async function listTree(root: string, repoId: string, requestedCommit: unknown): Promise<GitTree> {
+export async function listTree(root: string, repoId: string, requestedCommit: unknown, rules: readonly string[]): Promise<GitTree> {
   const commit = await verifyCommit(root, repoId, requestedCommit);
   let output;
   try {
@@ -121,17 +154,19 @@ export async function listTree(root: string, repoId: string, requestedCommit: un
   }
   const included: GitFile[] = [];
   const omitted: SourceTree['omitted'] = [];
+  const isExcluded = sourceExclusionMatcher(rules);
   for (const row of output.toString('utf8').split('\0').filter(Boolean)) {
     const tab = row.indexOf('\t');
     const [mode, type, blob, size] = row.slice(0, tab).trim().split(/\s+/);
     const path = row.slice(tab + 1);
-    const kind = classify(path);
+    const excluded = isExcluded(path);
+    const kind = excluded ? null : classify(path);
     if (type === 'blob' && /^100(?:644|755)$/.test(mode) && kind && Number(size) <= fileLimit && !path.includes('\uFFFD')) {
       included.push({ path, kind, size: Number(size), blob });
       continue;
     }
     const reason = mode === '120000' ? 'シンボリックリンク' : type === 'commit' ? 'サブモジュール'
-      : Number(size) > fileLimit ? '8 MiBを超えるファイル' : '対象外の形式またはパス';
+      : Number(size) > fileLimit ? '8 MiBを超えるファイル' : excluded ? customExclusionReason : '対象外の形式またはパス';
     omitted.push({ path, reason });
   }
   return { included, omitted };
@@ -167,9 +202,9 @@ function normalizeText(text: string) {
   return text.replace(/\r\n?/g, '\n');
 }
 
-export async function selectSources(root: string, repoId: string, commit: unknown, selections: unknown): Promise<Preview> {
-  requireThat(Array.isArray(selections) && selections.length > 0 && selections.length <= 24, '解析するファイルを1〜24件選択してください。');
-  const { included } = await listTree(root, repoId, commit);
+export async function selectSources(root: string, repoId: string, commit: unknown, selections: unknown, rules: readonly string[]): Promise<Preview> {
+  requireThat(Array.isArray(selections) && selections.length > 0, '解析するファイルを1件以上選択してください。');
+  const { included } = await listTree(root, repoId, commit, rules);
   const files = new Map(included.map((file) => [file.path, file]));
   const unique = new Set<string>();
   const sources: SelectedSource[] = [];
@@ -177,6 +212,7 @@ export async function selectSources(root: string, repoId: string, commit: unknow
   for (const rawSelection of selections as unknown[]) {
     const selection = fields(rawSelection);
     const file = typeof selection.path === 'string' ? files.get(selection.path) : undefined;
+    if (!file && typeof selection.path === 'string') requireIncludedSources([{ path: selection.path }], rules);
     requireThat(file && !unique.has(file.path), '解析できるファイルを重複なく選択してください。');
     unique.add(file.path);
     let data: ExtractedSource;
@@ -193,7 +229,6 @@ export async function selectSources(root: string, repoId: string, commit: unknow
       `${file.path} の範囲は1〜${data.values.length}で指定してください。`);
     const values = data.values.slice(start - 1, end);
     bytes += Buffer.byteLength(values.join(data.unit === 'page' ? '\f' : '\n'));
-    requireThat(bytes <= analysisLimit, '資料本文が48 KiBを超えています。対象ファイルや範囲を絞ってください。', 413);
     sources.push({ id: `S${sources.length + 1}`, path: data.path, kind: data.kind, unit: data.unit,
       start, end, total: data.values.length, values, digest: data.digest });
   }

@@ -27,6 +27,7 @@ const plantUmlDiagram: Diagram = {
   language: 'plantuml', description: '利用者がキャンセルを要求する。',
   source: '@startuml\nUser -> System: キャンセル要求\n@enduml',
 };
+const defaultExclusions = ['.gitignore', 'package-lock.json', '*.log', 'docs/internal.md', 'src/generated/'];
 
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1');
@@ -59,12 +60,18 @@ async function fixture(root: string) {
   const remote = join(root, 'remote');
   const docx = join(root, 'docx');
   await Promise.all([mkdir(join(work, 'docs'), { recursive: true }), mkdir(join(work, 'src'), { recursive: true }),
+    mkdir(join(work, 'generated'), { recursive: true }), mkdir(join(work, 'test'), { recursive: true }),
     mkdir(remote), mkdir(join(docx, 'word'), { recursive: true }).then(() => mkdir(join(docx, '_rels')))]);
   await Promise.all([
     writeFile(join(work, 'docs/spec.md'), '# 注文\n発送済みの注文はキャンセルできません。\n'),
     writeFile(join(work, 'src/cancel.js'), 'export const canCancel = (status) => status === "shipped";\n'),
     writeFile(join(work, 'docs/guide.pdf'), pdf()),
     writeFile(join(work, '.env'), 'FIXTURE_ONLY=discard\n'),
+    writeFile(join(work, '.gitignore'), 'scratch/\n'),
+    writeFile(join(work, 'package-lock.json'), '{}\n'),
+    writeFile(join(work, 'src/package-lock.json'), '{}\n'),
+    writeFile(join(work, 'generated/client.js'), 'export {};\n'),
+    writeFile(join(work, 'test/example.js'), 'export {};\n'),
     symlink('../src/cancel.js', join(work, 'docs/linked.md')),
     writeFile(join(docx, '[Content_Types].xml'),
       '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
@@ -181,11 +188,34 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   assert.ok(!JSON.stringify(await request('/repositories')).includes('fixture-read-token'));
   await request('/repositories/' + privateRepo.id + '/refresh', 'POST', { username: 'reader', token: 'invalid' }, 422);
   const path = '/repositories/' + id;
+  const exclusionPath = '/projects/' + defaultProjectId + '/source-exclusions';
   assert.deepEqual((await request<Branches>(path + '/branches')).branches, [{ name: 'main', commit }]);
   assert.equal((await request<CommitEntry[]>(path + '/history?commit=' + commit))[0].commit, commit);
+  assert.deepEqual(await request(exclusionPath), { rules: defaultExclusions });
+  const defaultTree = await request<SourceTree>(path + '/tree?commit=' + commit);
+  assert.deepEqual(defaultTree.omitted.filter(({ reason }) => reason === '解析対象の除外設定に一致').map(({ path }) => path),
+    ['.gitignore', 'package-lock.json', 'src/package-lock.json']);
+  await request(exclusionPath, 'PUT', { rules: [] });
   const tree = await request<SourceTree>(path + '/tree?commit=' + commit);
-  assert.deepEqual(tree.included.map((item) => item.path), ['docs/guide.docx', 'docs/guide.pdf', 'docs/spec.md', 'src/cancel.js']);
+  assert.deepEqual(tree.included.map((item) => item.path), ['.gitignore', 'docs/guide.docx', 'docs/guide.pdf',
+    'docs/spec.md', 'generated/client.js', 'package-lock.json', 'src/cancel.js', 'src/package-lock.json', 'test/example.js']);
   assert.deepEqual(tree.omitted.map((item) => item.path), ['.env', 'docs/linked.md']);
+  const rules = ['.gitignore', 'package-lock.json', '*.PDF', 'src/cancel.js', 'generated/'];
+  assert.deepEqual(await request(exclusionPath), { rules: [] });
+  assert.deepEqual(await request(exclusionPath, 'PUT', { rules: [...rules, 'package-lock.json'] }), { rules });
+  await request(exclusionPath, 'PUT', { rules: ['../spec.md'] }, 400);
+  assert.deepEqual(await request(exclusionPath), { rules });
+  const filteredTree = await request<SourceTree>(path + '/tree?commit=' + commit);
+  assert.deepEqual(await request('/repositories/' + privateRepo.id + '/tree?commit=' + commit), filteredTree);
+  assert.deepEqual(filteredTree.included.map((item) => item.path), ['docs/guide.docx', 'docs/spec.md', 'test/example.js']);
+  assert.deepEqual(filteredTree.omitted.filter(({ reason }) => reason === '解析対象の除外設定に一致').map(({ path }) => path),
+    ['.gitignore', 'docs/guide.pdf', 'generated/client.js', 'package-lock.json', 'src/cancel.js', 'src/package-lock.json']);
+  const excludedSelection = { commit, selections: [{ path: 'package-lock.json' }] };
+  await request(path + '/preview', 'POST', excludedSelection, 422);
+  await request(path + '/analyses', 'POST', { ...excludedSelection, confirmed: true }, 422);
+  assert.equal(runs, 0);
+  await request(exclusionPath, 'PUT', { rules: [] });
+  assert.deepEqual(await request(path + '/tree?commit=' + commit), tree);
   const selections = [{ path: 'docs/spec.md', start: 2, end: 2 }, { path: 'src/cancel.js', end: 1 },
     { path: 'docs/guide.pdf' }, { path: 'docs/guide.docx' }];
   const { sources } = await request<Preview>(path + '/preview', 'POST', { commit, selections });
@@ -200,6 +230,10 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   const failed = await request<Analysis>('/analyses/' + failure.id);
   assert.equal(failed.state, 'failed');
   assert.match(failed.error ?? '', /利用上限/);
+  await request(exclusionPath, 'PUT', { rules: ['src/cancel.js'] });
+  await request('/analyses/' + failure.id + '/retry', 'POST', { confirmed: true }, 422);
+  assert.equal(runs, 1);
+  await request(exclusionPath, 'PUT', { rules: [] });
   const job = await request<AnalysisJob>('/analyses/' + failure.id + '/retry', 'POST', { confirmed: true }, 202);
   const analysis = await request<Analysis>('/analyses/' + job.id);
   assert.equal(analysis.state, 'succeeded');
@@ -228,11 +262,17 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   await request(questionUrl + '/feedback', 'PUT', feedback);
 
   await writeFile(join(work, 'docs/spec.md'), '# 注文\n発送後もキャンセルできます。\n');
-  await git(['commit', '-am', 'Update specification']);
+  const smallFiles = Array.from({ length: 25 }, (_, index) => ({ path: 'docs/note-' + index + '.md' }));
+  await Promise.all(smallFiles.map(({ path }) => writeFile(join(work, path), '補足資料\n'.repeat(200))));
+  await git(['add', 'docs']);
+  await git(['commit', '-m', 'Update specification']);
   const updated = (await git(['rev-parse', 'HEAD'])).toString().trim();
   await git(['push', join(remote, 'public.git'), 'main']);
   await request(path + '/refresh', 'POST');
   assert.equal((await request<Branches>(path + '/branches')).branches[0].commit, updated);
+  const bulkPreview = await request<Preview>(path + '/preview', 'POST', { commit: updated, selections: smallFiles });
+  assert.equal(bulkPreview.sources.length, smallFiles.length);
+  assert.equal(bulkPreview.bytes, Buffer.byteLength('補足資料\n'.repeat(200)) * smallFiles.length);
   const items = await request<Discovery[]>('/discoveries');
   assert.equal(items.length, 1);
   assert.equal(items[0].priority, null);
@@ -277,7 +317,22 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   await request(scoped('/sessions/' + session.id), 'GET', undefined, 404);
   await request(scoped(questionUrl + '/feedback'), 'PUT', feedback, 404);
   await request(scoped(discovery), 'PATCH', { status: 'Investigating' }, 404);
+  const otherExclusions = '/projects/' + project.id + '/source-exclusions';
+  assert.deepEqual(await request(otherExclusions), { rules: defaultExclusions });
   const secondRegistration = await request<Repository>(scoped('/repositories'), 'POST', { url: target.base + '/public.git' }, 201);
+  const otherTree = scoped('/repositories/' + secondRegistration.id + '/tree?commit=' + commit);
+  assert.deepEqual(await request(otherTree), defaultTree);
+  const testExclusions = [...defaultExclusions, 'test/'];
+  await request(otherExclusions, 'PUT', { rules: testExclusions });
+  const excludedTree = await request<SourceTree>(otherTree);
+  assert.deepEqual(excludedTree.included, defaultTree.included.filter(({ path }) => path !== 'test/example.js'));
+  assert.ok(excludedTree.omitted.some(({ path, reason }) => path === 'test/example.js' && reason === '解析対象の除外設定に一致'));
+  await request(scoped('/repositories/' + secondRegistration.id + '/preview'), 'POST',
+    { commit, selections: [{ path: 'test/example.js' }] }, 422);
+  await request(otherExclusions, 'PUT', { rules: ['docs/'] });
+  const otherFilteredTree = await request<SourceTree>(otherTree);
+  assert.ok(!otherFilteredTree.included.some(({ path }) => path.startsWith('docs/')));
+  assert.deepEqual(await request(path + '/tree?commit=' + commit), tree);
   assert.notEqual(secondRegistration.id, id);
   assert.deepEqual((await request<Repository[]>(scoped('/repositories'))).map(({ id }) => id), [secondRegistration.id]);
   await request('/repositories/' + secondRegistration.id + '/branches', 'GET', undefined, 404);
@@ -375,5 +430,36 @@ test('existing SQLite repositories, analyses, sessions and discoveries migrate t
     assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
   } finally {
     store.db.close();
+  }
+});
+
+test('existing repository exclusions merge into their project once', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'specquest-exclusion-migration-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const path = join(dataDir, 'legacy.sqlite');
+  const legacy = new Store(path);
+  const other = legacy.saveProject({ name: '別のプロジェクト' });
+  legacy.saveRepository({ id: 'first', url: 'https://example.invalid/first.git' }, 'main', defaultProjectId);
+  legacy.saveRepository({ id: 'second', url: 'https://example.invalid/second.git' }, 'main', defaultProjectId);
+  legacy.db.exec('CREATE TABLE source_exclusions (repoId TEXT PRIMARY KEY REFERENCES repositories(id), rules TEXT NOT NULL)');
+  const insert = legacy.db.prepare('INSERT INTO source_exclusions VALUES (?, ?)');
+  insert.run('first', '[".gitignore","*.json"]');
+  insert.run('second', '[".gitignore","src/generated/"]');
+  legacy.db.close();
+
+  const migrated = new Store(path);
+  try {
+    assert.deepEqual(migrated.sourceExclusions(defaultProjectId), ['.gitignore', '*.json', 'src/generated/']);
+    assert.deepEqual(migrated.sourceExclusions(other.id), defaultExclusions);
+    migrated.saveSourceExclusions(defaultProjectId, []);
+  } finally {
+    migrated.db.close();
+  }
+
+  const reopened = new Store(path);
+  try {
+    assert.deepEqual(reopened.sourceExclusions(defaultProjectId), []);
+  } finally {
+    reopened.db.close();
   }
 });

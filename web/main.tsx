@@ -122,7 +122,7 @@ function App() {
         : onAdmin ? <Projects projects={projects} activeId={requestedProject}
           onOpen={(id) => visit(projectPath('/repositories', id))} onSave={saveProject} />
         : !activeProject ? <Alert severity="warning">プロジェクトが見つかりません。上のメニューから選択してください。</Alert>
-        : page === '/repositories' ? <Repositories key={activeProject.id}
+        : page === '/repositories' ? <Repositories key={activeProject.id} projectId={activeProject.id}
           repoId={url.searchParams.get('repo')} analysisId={url.searchParams.get('analysis')} go={go} />
         : page === '/discoveries' ? <Discoveries key={activeProject.id} go={go} />
         : <Quest key={activeProject.id} sid={url.searchParams.get('session')} go={go} initial={url.pathname === '/'} />}

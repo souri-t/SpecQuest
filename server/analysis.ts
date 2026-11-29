@@ -137,6 +137,9 @@ async function codexJson(outputSchema: object, prompt: string, data: unknown): P
     if (/usage limit|rate limit|quota|too many requests|\b429\b|out of credits/.test(detail)) {
       throw new Problem(429, 'Codexの利用上限に達しました。時間をおいて再試行してください。');
     }
+    if (/context_length_exceeded|context window|maximum context length|context length limit/.test(detail)) {
+      throw new Problem(413, '資料がCodexで一度に処理できる量を超えました。資料の選択に戻り、ファイルを絞ってください。');
+    }
     if (/not logged|login required|auth required|\b401\b|authentication|missing credentials|sign in/.test(detail)) {
       throw new Problem(503, 'Codex CLIの認証が必要です。docker compose exec app codex login --device-auth を実行してください。');
     }

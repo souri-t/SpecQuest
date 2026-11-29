@@ -141,8 +141,8 @@ legend { padding: 0; }
 .omitted { margin-top: 12px; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .omitted p { padding-top: 4px; }
 summary { cursor: pointer; }
-.ranges { display: grid; gap: 8px; margin-bottom: 12px; }
-.range-row { display: grid; grid-template-columns: minmax(0, 1fr) 103px 103px auto; align-items: center; gap: 8px; border-bottom: 1px solid #edf0f6; padding: 0 0 8px; font-size: .86rem; }
+.selected-files { display: grid; gap: 8px; margin-bottom: 12px; }
+.selected-file-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; border-bottom: 1px solid #edf0f6; padding: 0 0 8px; font-size: .86rem; }
 .preview-heading { display: flex; justify-content: space-between; gap: 10px; margin: 16px 0 8px; font-size: .89rem; }
 .preview-heading span { color: var(--muted); }
 .preview-file { border: 1px solid var(--line); padding: 8px 10px; margin: 6px 0; border-radius: 7px; font-size: .84rem; overflow-wrap: anywhere; }
@@ -227,8 +227,6 @@ summary { cursor: pointer; }
   .metric-grid { grid-template-columns: 1fr; gap: 7px; }
   .metric { padding: 10px; }
   .metric div { display: flex; align-items: center; gap: 10px; }
-  .range-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
-  .range-row > span { grid-column: 1 / -1; }
   .approve-row { flex-wrap: wrap; }
   .workspace-heading { align-items: start; }
 }

@@ -8,7 +8,9 @@ import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
 import { generate, generateIssueDraft } from './analysis.js';
 import { Issues } from './issues.js';
-import { normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources } from './git.js';
+import {
+  normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources, readSourceExclusions, requireIncludedSources,
+} from './git.js';
 import { defaultProjectId } from '../shared/contracts.js';
 import type { AnalysisJob, AnalysisResult, Repository, SelectedSource } from '../shared/contracts.js';
 import { readDiagram, renderPlantUml } from './diagram.js';
@@ -71,6 +73,17 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
   app.post('/api/projects', (req, res) => res.status(201).json(store.saveProject(req.body)));
   app.patch('/api/projects/:id', (req, res) => res.json(store.saveProject(req.body, req.params.id)));
 
+  app.get('/api/projects/:id/source-exclusions', (req, res) => {
+    const project = store.project(req.params.id);
+    res.json({ rules: store.sourceExclusions(project.id) });
+  });
+  app.put('/api/projects/:id/source-exclusions', (req, res) => {
+    const project = store.project(req.params.id);
+    const rules = readSourceExclusions(req.body?.rules);
+    store.saveSourceExclusions(project.id, rules);
+    res.json({ rules });
+  });
+
   function projectId(req: Pick<Request, 'query'>) {
     return store.project(req.query.project ?? defaultProjectId).id;
   }
@@ -119,19 +132,24 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
     res.json(await listHistory(gitRoot, repo.id, req.query.commit));
   });
   app.get('/api/repositories/:id/tree', async (req, res) => {
-    const repo = repositoryFrom(req);
-    const { included, omitted } = await listTree(gitRoot, repo.id, req.query.commit);
+    const project = projectId(req);
+    const repo = store.repository(req.params.id, project);
+    const { included, omitted } = await listTree(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project));
     res.json({ included: included.map(({ blob: _blob, ...file }) => file), omitted });
   });
   app.post('/api/repositories/:id/preview', async (req, res) => {
-    const repo = repositoryFrom(req);
-    res.json(await selectSources(gitRoot, repo.id, req.body?.commit, req.body?.selections));
+    const project = projectId(req);
+    const repo = store.repository(req.params.id, project);
+    const preview = await selectSources(gitRoot, repo.id, req.body?.commit, req.body?.selections, store.sourceExclusions(project));
+    requireIncludedSources(preview.sources, store.sourceExclusions(project));
+    res.json(preview);
   });
   app.get('/api/repositories/:id/analyses', (req, res) => {
     const repo = repositoryFrom(req);
     res.json(store.listAnalyses(repo.id));
   });
-  function startAnalysis(repoId: string, commit: string, fingerprint: string, sources: SelectedSource[]): AnalysisJob {
+  function startAnalysis(project: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[]): AnalysisJob {
+    requireIncludedSources(sources, store.sourceExclusions(project));
     const existing = store.findAnalysis(repoId, fingerprint);
     if (existing) return existing;
     requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
@@ -156,19 +174,21 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
     }
   }
   app.post('/api/repositories/:id/analyses', async (req, res) => {
-    const repo = repositoryFrom(req);
+    const project = projectId(req);
+    const repo = store.repository(req.params.id, project);
     const { commit, selections, confirmed } = fields(req.body);
     requireThat(confirmed === true, 'Codexへ送る資料を確認してください。');
     requireThat(typeof commit === 'string', 'コミットSHAが不正です。');
-    const { sources } = await selectSources(gitRoot, repo.id, commit, selections);
+    const { sources } = await selectSources(gitRoot, repo.id, commit, selections, store.sourceExclusions(project));
     const fingerprint = createHash('sha256').update(JSON.stringify({ commit, sources })).digest('hex');
-    res.status(202).json(startAnalysis(repo.id, commit, fingerprint, sources));
+    res.status(202).json(startAnalysis(project, repo.id, commit, fingerprint, sources));
   });
   app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id, projectId(req))));
   app.post('/api/analyses/:id/retry', (req, res) => {
-    const input = store.analysisInput(req.params.id, projectId(req));
+    const project = projectId(req);
+    const input = store.analysisInput(req.params.id, project);
     requireThat(input.state === 'failed' && req.body?.confirmed === true, '再送する資料を確認してください。');
-    res.status(202).json(startAnalysis(input.repoId, input.commitSha, input.fingerprint, input.sources));
+    res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.fingerprint, input.sources));
   });
   app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body, projectId(req))));
   app.get('/api/sets', (req, res) => res.json(store.sets(projectId(req))));
