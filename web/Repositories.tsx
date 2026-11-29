@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
-  FormControlLabel, MenuItem, TextField } from '@mui/material';
+  FormControlLabel, MenuItem, Tab, Tabs, TextField } from '@mui/material';
 import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, kindLabels, letters, Tone } from './ui';
 import { DiagramEditor, DiagramFigure } from './Diagrams';
 import { RepositoryIssueSettings } from './Issues';
@@ -225,12 +225,16 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
 }) {
   const [query, setQuery] = useState('');
   const [folder, setFolder] = useState('');
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const [step, setStep] = useState<'selection' | 'preview'>('selection');
+  const [previewFile, setPreviewFile] = useState(0);
   const [selected, setSelected] = useState(new Set<string>());
   const [page, setPage] = useState(0);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const fileList = useRef<HTMLDivElement>(null);
   const folders = useMemo(() => {
     const paths = new Set<string>();
     for (const { path } of tree.included) {
@@ -241,11 +245,20 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
   }, [tree]);
   const pageSize = 45;
   const matchQuery = (path: string) => path.toLowerCase().includes(query.toLowerCase().trim()) && (!folder || path.startsWith(folder + '/'));
-  const visible = tree.included.filter(({ path }) => matchQuery(path));
+  const visible = tree.included.filter(({ path }) => selectedOnly ? selected.has(path) : matchQuery(path));
+  const pages = Math.max(1, Math.ceil(visible.length / pageSize));
+  const currentPage = Math.min(page, pages - 1);
+  const pageFiles = visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  const offPageSelected = selected.size - pageFiles.filter(({ path }) => selected.has(path)).length;
   const omitted = tree.omitted.filter(({ path }) => matchQuery(path));
   const selections = [...selected].map((path) => ({ path }));
   const visibleSelected = visible.filter(({ path }) => selected.has(path)).length;
+  const source = preview?.sources[previewFile];
   const allSelected = visible.length > 0 && visibleSelected === visible.length;
+
+  useEffect(() => {
+    fileList.current?.scrollTo({ top: 0 });
+  }, [currentPage, query, folder, selectedOnly]);
 
   function update(next: Set<string>) {
     setSelected(next); setPreview(null); setConfirmed(false); setError('');
@@ -264,36 +277,79 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
     }
     update(next);
   }
+  function removePreviewFile() {
+    if (!preview || !source) return;
+    const next = new Set(selected);
+    next.delete(source.path);
+    update(next);
+    const sources = preview.sources.filter(({ path }) => path !== source.path);
+    if (!sources.length) {
+      setStep('selection');
+      return;
+    }
+    const removedBytes = new TextEncoder().encode(source.values.join(source.unit === 'page' ? '\f' : '\n')).byteLength;
+    setPreview({ sources, bytes: preview.bytes - removedBytes });
+    setPreviewFile(Math.min(previewFile, sources.length - 1));
+  }
   async function loadPreview() {
-    setBusy('preview'); setError(''); setPreview(null); setConfirmed(false);
-    try { setPreview(await api<Preview>(base + '/preview', 'POST', { commit, selections })); }
+    if (preview) {
+      setStep('preview');
+      return;
+    }
+    setBusy('preview'); setError(''); setConfirmed(false);
+    try {
+      const result = await api<Preview>(base + '/preview', 'POST', { commit, selections });
+      if (result.sources.length !== selections.length || result.sources.some(({ path }, index) => path !== selections[index].path)) {
+        throw new Error('プレビューのファイルが選択内容と一致しません。もう一度プレビューしてください。');
+      }
+      setPreview(result);
+      setPreviewFile(0);
+      setStep('preview');
+    }
     catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(''); }
   }
   async function analyze() {
+    if (!preview || !confirmed) return;
     setBusy('analysis'); setError('');
     try {
-      const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, selections, confirmed });
+      const value = await api<AnalysisJob>(base + '/analyses', 'POST', {
+        commit, selections: preview.sources.map(({ path }) => ({ path })), confirmed,
+      });
       selectAnalysis(value.id);
     } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(''); }
   }
 
-  return <>
-    <section className="panel workspace-panel">
-      <div className="workspace-heading"><div><h2>解析する資料</h2><p>コミット <code>{commit.slice(0, 10)}</code></p></div>
-        <Tone>{selected.size}件選択</Tone></div>
-      <div className="revision-fields">
+  return <section className="panel workspace-panel source-picker">
+    <div className="workspace-heading"><div><h2>解析する資料</h2><p>コミット <code>{commit.slice(0, 10)}</code></p></div></div>
+    <Tabs value={step} onChange={(_, next: 'selection' | 'preview') => {
+      if (next === 'preview') void loadPreview();
+      else setStep('selection');
+    }} aria-label="解析する資料の操作">
+      <Tab label="ファイル選択" value="selection" id="source-selection-tab" aria-controls="source-selection-panel" disabled={Boolean(busy)} />
+      <Tab label="送信プレビュー" value="preview" id="source-preview-tab" aria-controls="source-preview-panel"
+        disabled={!selected.size || Boolean(busy)} />
+    </Tabs>
+    <div className="source-step" role="tabpanel" id="source-selection-panel" aria-labelledby="source-selection-tab" hidden={step !== 'selection'}>
+      {!selectedOnly && <div className="revision-fields">
         <TextField label="ファイル名・パスで検索" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0); }} />
         <TextField select label="フォルダ" value={folder} onChange={(event) => { setFolder(event.target.value); setPage(0); }}>
           <MenuItem value="">すべてのフォルダ</MenuItem>
           {folders.map((path) => <MenuItem key={path} value={path}>{path}</MenuItem>)}
         </TextField>
+      </div>}
+      <div className="source-filters">
+        <FormControlLabel control={<Checkbox checked={allSelected} indeterminate={visibleSelected > 0 && !allSelected}
+          onChange={toggleAll} disabled={!visible.length || Boolean(busy)} />} label="全選択" />
+        <FormControlLabel control={<Checkbox checked={selectedOnly} onChange={(event) => {
+          setSelectedOnly(event.target.checked); setPage(0);
+        }} disabled={Boolean(busy)} />} label="選択済みのみ" />
+        {selected.size > 0 && <Button size="small" onClick={() => update(new Set())} disabled={Boolean(busy)}>すべての選択を解除</Button>}
       </div>
-      <FormControlLabel control={<Checkbox checked={allSelected} indeterminate={visibleSelected > 0 && !allSelected}
-        onChange={toggleAll} disabled={!visible.length || Boolean(busy)} />} label="全選択" />
-      <div className="file-list">
-        {visible.slice(page * pageSize, (page + 1) * pageSize).map(({ path, kind }) => <div className="file-row" key={path}>
+      {offPageSelected > 0 && <p className="muted">このページに表示されていない選択済みファイルが {offPageSelected} 件あります。</p>}
+      <div ref={fileList} className="file-list source-file-list" tabIndex={0} role="region" aria-label="ファイル一覧">
+        {pageFiles.map(({ path, kind }) => <div className="file-row" key={path}>
           <FormControlLabel control={<Checkbox checked={selected.has(path)} onChange={() => toggle(path)} disabled={Boolean(busy)} />}
             label={<span><Icon name="source" size={16} />{path}</span>} />
           <span className="file-kind">{kindLabels[kind]}</span>
@@ -301,44 +357,60 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
         {!visible.length && <p className="muted">条件に一致するファイルがありません。</p>}
       </div>
       {visible.length > pageSize && <div className="pager">
-        <Button disabled={page === 0} onClick={() => setPage((value) => value - 1)}>前へ</Button>
-        <span>{page + 1} / {Math.ceil(visible.length / pageSize)}</span>
-        <Button disabled={(page + 1) * pageSize >= visible.length} onClick={() => setPage((value) => value + 1)}>次へ</Button>
+        <Button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>前へ</Button>
+        <span>{currentPage + 1} / {pages}</span>
+        <Button disabled={currentPage >= pages - 1} onClick={() => setPage(currentPage + 1)}>次へ</Button>
       </div>}
-      {omitted.length > 0 && <details className="omitted">
+      {!selectedOnly && omitted.length > 0 && <details className="omitted">
         <summary>解析対象外のファイル（{omitted.length}件）</summary>
         {omitted.slice(0, 60).map(({ path, reason }) => <p key={path}><code>{path}</code> · {reason}</p>)}
         {omitted.length > 60 && <p>パスの検索で表示範囲を絞れます。</p>}
       </details>}
-    </section>
-
-    {selected.size > 0 && <section className="panel workspace-panel">
-      <div className="workspace-heading"><div><h2>送信範囲の確認</h2><p>選択したファイルの全文が対象です。</p></div></div>
-      <div className="selected-files">
-        {[...selected].map((path) => <div className="selected-file-row" key={path}>
-          <span className="breakable">{path}</span>
-          <Button onClick={() => toggle(path)} disabled={Boolean(busy)} size="small" aria-label={path + ' を選択から外す'}>外す</Button>
-        </div>)}
-      </div>
-      <div className="button-row"><Button variant="outlined" onClick={loadPreview} disabled={Boolean(busy)}>
-        {busy === 'preview' ? '抽出中…' : '送信内容をプレビュー'}
-      </Button></div>
-      {preview && <>
-        <div className="preview-heading"><strong>Codexに送る資料本文</strong><span>{(preview.bytes / 1024).toFixed(1)} KiB</span></div>
-        {preview.sources.map((source) => <details className="preview-file" key={source.id}>
-          <summary>{source.path} · {source.unit === 'page' ? 'ページ' : '行'} {source.start}–{source.end} / {source.total}</summary>
-          <pre>{source.values.join(source.unit === 'page' ? '\n\n' : '\n')}</pre>
-        </details>)}
+    </div>
+    <div className="source-step" role="tabpanel" id="source-preview-panel" aria-labelledby="source-preview-tab" hidden={step !== 'preview'}>
+      {preview && source && <>
+        <div className="preview-heading">
+          <strong>選択した送信対象ファイル</strong>
+          <div className="preview-heading-actions">
+            <Button size="small" onClick={removePreviewFile} disabled={Boolean(busy)}>このファイルを外す</Button>
+            <span>{preview.sources.length}件 · {(preview.bytes / 1024).toFixed(1)} KiB</span>
+          </div>
+        </div>
+        <div className="source-preview-layout">
+          <nav className="source-preview-files" aria-label="送信するファイル">
+            {preview.sources.map((item, index) => <button key={item.id} type="button" aria-current={index === previewFile ? 'true' : undefined}
+              onClick={() => setPreviewFile(index)}>{item.path}</button>)}
+          </nav>
+          <div className="source-preview-reader">
+            <h3>{source.path}</h3>
+            <pre key={source.id} tabIndex={0} aria-label="送信する本文">
+              {source.unit === 'line' && <span className="source-line-numbers" aria-hidden="true">
+                {source.values.map((_, index) => source.start + index).join('\n')}
+              </span>}
+              <code>{source.values.join(source.unit === 'page' ? '\n\n' : '\n')}</code>
+            </pre>
+          </div>
+        </div>
+      </>}
+    </div>
+    <div className="source-actions">
+      <ErrorNotice message={error} />
+      {step === 'selection' ? <div className="source-action-row">
+        <Tone>{selected.size}件選択</Tone>
+        <Button variant="contained" onClick={loadPreview} disabled={!selected.size || Boolean(busy)}>
+          {busy === 'preview' ? '抽出中…' : '送信内容をプレビュー'}
+        </Button>
+      </div> : <div className="source-action-row source-review-actions">
+        <Button variant="outlined" onClick={() => setStep('selection')} disabled={Boolean(busy)}>選択に戻る</Button>
         <FormControlLabel className="consent" control={<Checkbox checked={confirmed}
           onChange={(event) => setConfirmed(event.target.checked)} disabled={Boolean(busy)} />}
-          label="プレビューに表示された資料とパスをCodexのサービスに送信する" />
-        <div className="button-row"><Button variant="contained" onClick={analyze} disabled={!confirmed || Boolean(busy)}>
+          label="資料とパスをCodexに送信することに同意する" />
+        <Button variant="contained" onClick={analyze} disabled={!confirmed || Boolean(busy)}>
           {busy === 'analysis' ? '解析を開始中…' : '解析して出題案を作る'}
-        </Button><span className="muted">GPT-6 Luna · 低推論 · 標準速度</span></div>
-      </>}
-    </section>}
-    <ErrorNotice message={error} />
-  </>;
+        </Button>
+      </div>}
+    </div>
+  </section>;
 }
 
 function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {

@@ -141,13 +141,28 @@ legend { padding: 0; }
 .omitted { margin-top: 12px; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .omitted p { padding-top: 4px; }
 summary { cursor: pointer; }
-.selected-files { display: grid; gap: 8px; margin-bottom: 12px; }
-.selected-file-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; border-bottom: 1px solid #edf0f6; padding: 0 0 8px; font-size: .86rem; }
-.preview-heading { display: flex; justify-content: space-between; gap: 10px; margin: 16px 0 8px; font-size: .89rem; }
+.source-picker { --source-list-height: clamp(160px, 37dvh, 400px); --source-padding: 20px; }
+.source-picker .MuiTabs-root { border-bottom: 1px solid var(--line); }
+.source-step { padding-top: 16px; }
+.source-filters { display: flex; flex-wrap: wrap; gap: 12px; padding-left: 8px; }
+.source-file-list { margin-top: 0; max-height: var(--source-list-height); overflow-y: auto; }
+.source-step .omitted { max-height: var(--source-list-height); overflow-y: auto; }
+.preview-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: .89rem; }
+.preview-heading-actions { display: flex; align-items: center; gap: 8px; }
 .preview-heading span { color: var(--muted); }
-.preview-file { border: 1px solid var(--line); padding: 8px 10px; margin: 6px 0; border-radius: 7px; font-size: .84rem; overflow-wrap: anywhere; }
-.preview-file pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 250px; overflow: auto; padding: 8px; background: #f5f7fb; border-radius: 6px; }
-.consent.MuiFormControlLabel-root { margin: 5px 0; }
+.source-preview-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); border: 1px solid var(--line); border-radius: 8px; }
+.source-preview-files { overflow-y: auto; max-height: var(--source-list-height); border-right: 1px solid var(--line); padding: 3px; }
+.source-preview-files button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); padding: 8px; border-radius: 5px; font-size: .84rem; overflow-wrap: anywhere; cursor: pointer; }
+.source-preview-files button:hover, .source-preview-files button[aria-current] { background: var(--blue-soft); color: var(--blue); }
+.source-preview-files button:focus-visible { outline-offset: -2px; }
+.source-preview-reader { min-width: 0; }
+.source-preview-reader h3 { padding: 8px 10px; font-size: .85rem; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.source-preview-reader pre { display: flex; gap: 12px; margin: 0; padding: 10px; min-height: 125px; max-height: var(--source-list-height); overflow: auto; font: .83rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.source-preview-reader code { font: inherit; }
+.source-line-numbers { text-align: right; color: var(--muted); user-select: none; }
+.source-actions { position: sticky; bottom: 0; z-index: 2; margin: 16px calc(-1 * var(--source-padding)) calc(-1 * var(--source-padding)); padding: 10px var(--source-padding); border-top: 1px solid var(--line); border-radius: 0 0 14px 14px; background: var(--white); box-shadow: 0 -4px 14px rgba(30, 47, 77, .07); }
+.source-action-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.source-review-actions .consent.MuiFormControlLabel-root { margin: 0; }
 .consent .MuiFormControlLabel-label { font-size: .84rem; }
 .history-row { width: 100%; margin-top: 6px; padding: 9px 4px; background: none; border: 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr 1fr auto auto; gap: 8px; text-align: left; align-items: center; color: var(--muted); cursor: pointer; font-size: .83rem; }
 .history-row:hover, .log-row:hover { background: #f6f8fd; }
@@ -224,6 +239,10 @@ summary { cursor: pointer; }
   .repo-nav nav { display: flex; flex-wrap: wrap; gap: 3px; }
   .repo-nav-item { width: auto; max-width: 100%; border: 1px solid var(--line); }
   .revision-fields { grid-template-columns: 1fr; }
+  .source-picker { --source-padding: 16px; }
+  .source-preview-layout { grid-template-columns: minmax(0, 1fr); }
+  .source-preview-files { max-height: 130px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .source-review-actions .consent.MuiFormControlLabel-root { order: -1; flex-basis: 100%; }
   .metric-grid { grid-template-columns: 1fr; gap: 7px; }
   .metric { padding: 10px; }
   .metric div { display: flex; align-items: center; gap: 10px; }
