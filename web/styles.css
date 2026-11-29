@@ -149,6 +149,7 @@ summary { cursor: pointer; }
 .source-step .omitted { max-height: var(--source-list-height); overflow-y: auto; }
 .preview-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; font-size: .89rem; }
 .preview-heading-actions { display: flex; align-items: center; gap: 8px; }
+.source-model-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 360px; margin: 0 0 12px; }
 .preview-heading span { color: var(--muted); }
 .source-preview-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); border: 1px solid var(--line); border-radius: 8px; }
 .source-preview-files { overflow-y: auto; max-height: var(--source-list-height); border-right: 1px solid var(--line); padding: 3px; }

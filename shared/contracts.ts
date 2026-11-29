@@ -11,6 +11,23 @@ export type ResolutionCause = typeof causes[number];
 export const findingKinds = ['Documented', 'Implemented', 'Discrepancy', 'Undetermined'] as const;
 export type FindingKind = typeof findingKinds[number];
 
+export const reasoningLabels = {
+  low: '低', medium: '中', high: '高', xhigh: '非常に高い', max: '最大', ultra: 'Ultra',
+} as const;
+export type ReasoningEffort = keyof typeof reasoningLabels;
+const lunaEfforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+const fullEfforts = [...lunaEfforts, 'ultra'] as const;
+export const analysisModels = {
+  'gpt-6-luna': { label: 'GPT-6 Luna', efforts: lunaEfforts },
+  'gpt-6.2-sol': { label: 'GPT-6.2 Sol', efforts: fullEfforts },
+  'gpt-6.2-astra': { label: 'GPT-6.2 Astra', efforts: fullEfforts },
+} as const;
+export interface AnalysisSettings {
+  model: keyof typeof analysisModels;
+  effort: ReasoningEffort;
+}
+export const defaultAnalysisSettings: AnalysisSettings = { model: 'gpt-6-luna', effort: 'low' };
+
 export type SourceKind = 'document' | 'code' | 'config';
 export type SourceUnit = 'line' | 'page';
 
@@ -140,7 +157,11 @@ export interface Branch { name: string; commit: string }
 export interface Branches { defaultBranch: string; branches: Branch[] }
 export interface CommitEntry { commit: string; subject: string }
 
-export interface AnalysisResult { findings: Finding[]; questions: QuestionDraft[] }
+export interface AnalysisResult {
+  findings: Finding[];
+  questions: QuestionDraft[];
+  omitted?: { findings: number; questions: number };
+}
 export type AnalysisState = 'running' | 'succeeded' | 'failed';
 export interface AnalysisSummary {
   id: string;

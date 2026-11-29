@@ -13,9 +13,9 @@ import { validateAnalysis } from '../server/analysis.js';
 import { Store } from '../server/store.js';
 import { readDiagram } from '../server/diagram.js';
 import { sampleQuestions } from '../server/sample.js';
-import { defaultProjectId } from '../shared/contracts.js';
+import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
 import type {
-  Analysis, AnalysisJob, Branches, CommitEntry, Diagram, Discovery, Preview, Project, QuestSetReference, Repository,
+  Analysis, AnalysisJob, AnalysisSettings, Branches, CommitEntry, Diagram, Discovery, Preview, Project, QuestSetReference, Repository,
   SelectedSource, Session, SessionReference, SourceTree,
 } from '../shared/contracts.js';
 
@@ -161,9 +161,11 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   t.after(() => target.server.close());
   process.env.SSL_CERT_FILE = target.cert;
   let runs = 0;
+  const usedSettings: AnalysisSettings[] = [];
   const dataDir = join(root, 'data');
-  const { app, store } = makeApp({ dataDir, generateAnalysis: async (sources) => {
+  const { app, store } = makeApp({ dataDir, generateAnalysis: async (sources, settings) => {
     runs += 1;
+    usedSettings.push(settings);
     if (runs === 1) throw new Problem(429, 'テスト上の利用上限');
     return validateAnalysis(makeResult(sources), sources);
   } });
@@ -222,11 +224,35 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   assert.match(sources[2].values[0], /PDF evidence/);
   assert.equal(sources[2].unit, 'page');
   assert.match(sources[3].values[0], /Word evidence/);
+  const misplaced = makeResult(sources);
+  const docRef = misplaced.findings[0].evidence[0];
+  docRef.start = 20;
+  docRef.end = 20;
+  assert.equal(validateAnalysis(misplaced, sources).questions[0].evidence[0].start, 2);
+  const pdfSource = { ...sources[2], start: 4, end: 5, values: ['別のページ', 'PDF evidence'] };
+  misplaced.findings[0].evidence = [{ sourceId: pdfSource.id, start: 4, end: 4, quote: 'PDF evidence' }];
+  assert.equal(validateAnalysis(misplaced, [...sources.slice(0, 2), pdfSource]).questions[0].evidence[0].start, 5);
+  const duplicate = { ...pdfSource, values: ['PDF evidence', 'PDF evidence'] };
+  misplaced.findings[0].evidence[0].start = 3;
+  misplaced.findings[0].evidence[0].end = 3;
+  assert.throws(() => validateAnalysis(misplaced, [...sources.slice(0, 2), duplicate]), /引用がファイル内に複数/);
   const invalid = makeResult(sources);
   invalid.findings[0].evidence[0].quote = '存在しない引用';
   assert.throws(() => validateAnalysis(invalid, sources), /根拠/);
+  const mixed = makeResult(sources);
+  mixed.findings[1].evidence[1].quote = '存在しない引用';
+  mixed.questions.push({ ...mixed.questions[0], choices: ['重複', '重複', '返金する', '保留する'] });
+  const verified = validateAnalysis(mixed, sources, true);
+  assert.equal(verified.findings.length, 1);
+  assert.equal(verified.questions.length, 1);
+  assert.deepEqual(verified.omitted, { findings: 1, questions: 1 });
+  assert.throws(() => validateAnalysis(invalid, sources, true), /本文と一致しません/);
+  assert.throws(() => validateAnalysis({ ...verified, questions: [mixed.questions[1]] }, sources, true), /4択または正答/);
   await request(path + '/analyses', 'POST', { commit, selections }, 400);
-  const failure = await request<AnalysisJob>(path + '/analyses', 'POST', { commit, selections, confirmed: true }, 202);
+  const analysisRequest = { commit, selections, confirmed: true };
+  await request(path + '/analyses', 'POST', { ...analysisRequest, settings: { model: 'gpt-6-luna', effort: 'ultra' } }, 400);
+  const settings = { model: 'gpt-6.2-sol', effort: 'high' };
+  const failure = await request<AnalysisJob>(path + '/analyses', 'POST', { ...analysisRequest, settings }, 202);
   const failed = await request<Analysis>('/analyses/' + failure.id);
   assert.equal(failed.state, 'failed');
   assert.match(failed.error ?? '', /利用上限/);
@@ -239,8 +265,12 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   assert.equal(analysis.state, 'succeeded');
   assert.equal(analysis.result?.findings[1].evidence.length, 2);
   assert.deepEqual(analysis.result?.questions[0].diagram, mermaidDiagram);
-  assert.equal((await request<AnalysisJob>(path + '/analyses', 'POST', { commit, selections, confirmed: true }, 202)).id, job.id);
+  assert.equal((await request<AnalysisJob>(path + '/analyses', 'POST', { ...analysisRequest, settings }, 202)).id, job.id);
   assert.equal(runs, 2);
+  assert.deepEqual(usedSettings, [settings, settings]);
+  const defaultJob = await request<AnalysisJob>(path + '/analyses', 'POST', analysisRequest, 202);
+  assert.notEqual(defaultJob.id, job.id);
+  assert.deepEqual(usedSettings[2], defaultAnalysisSettings);
   await request('/analyses/' + job.id + '/approve', 'POST', {
     indexes: [0], title: '注文', diagrams: [{ index: 1, diagram: plantUmlDiagram }],
   }, 400);
@@ -421,6 +451,7 @@ test('existing SQLite repositories, analyses, sessions and discoveries migrate t
     assert.equal(store.project(defaultProjectId).repositoryCount, 1);
     assert.equal(store.repository('legacy-repo', defaultProjectId).defaultBranch, 'main');
     assert.equal(store.analysis('legacy-analysis', defaultProjectId).setId, 'legacy-set');
+    assert.deepEqual(store.analysisInput('legacy-analysis', defaultProjectId).settings, defaultAnalysisSettings);
     assert.equal(store.session('legacy-session', defaultProjectId).reflections[0].comment, '既存コメント');
     const [discovery] = store.discoveries(defaultProjectId);
     assert.equal(discovery.id, 'legacy-discovery');

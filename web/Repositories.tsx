@@ -7,9 +7,10 @@ import { DiagramEditor, DiagramFigure } from './Diagrams';
 import { RepositoryIssueSettings } from './Issues';
 import { SourceExclusionsDialog } from './SourceExclusions';
 import { renderDiagramImage } from './diagram-image';
+import { analysisModels, defaultAnalysisSettings, reasoningLabels } from '../shared/contracts';
 import type {
-  Analysis, AnalysisJob, AnalysisSummary, Branch, Branches, CommitEntry, Diagram, Navigate, Preview, QuestSetReference,
-  Repository, SessionReference, SourceTree,
+  Analysis, AnalysisJob, AnalysisSettings, AnalysisSummary, Branch, Branches, CommitEntry, Diagram, Navigate, Preview, QuestSetReference,
+  ReasoningEffort, Repository, SessionReference, SourceTree,
 } from '../shared/contracts';
 
 const displayName = (url: string) => new URL(url).pathname.replace(/\/$/, '').replace(/\.git$/, '').split('/').filter(Boolean).slice(-2).join('/');
@@ -231,6 +232,7 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
   const [selected, setSelected] = useState(new Set<string>());
   const [page, setPage] = useState(0);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [settings, setSettings] = useState(defaultAnalysisSettings);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -314,7 +316,7 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
     setBusy('analysis'); setError('');
     try {
       const value = await api<AnalysisJob>(base + '/analyses', 'POST', {
-        commit, selections: preview.sources.map(({ path }) => ({ path })), confirmed,
+        commit, selections: preview.sources.map(({ path }) => ({ path })), confirmed, settings,
       });
       selectAnalysis(value.id);
     } catch (problem) { setError(errorMessage(problem)); }
@@ -375,6 +377,20 @@ function SourcePicker({ tree, commit, base, selectAnalysis }: {
             <Button size="small" onClick={removePreviewFile} disabled={Boolean(busy)}>このファイルを外す</Button>
             <span>{preview.sources.length}件 · {(preview.bytes / 1024).toFixed(1)} KiB</span>
           </div>
+        </div>
+        <div className="source-model-settings">
+          <TextField select size="small" label="解析モデル" value={settings.model} disabled={Boolean(busy)}
+            onChange={(event) => {
+              const model = event.target.value as AnalysisSettings['model'];
+              const efforts: readonly ReasoningEffort[] = analysisModels[model].efforts;
+              setSettings({ model, effort: efforts.includes(settings.effort) ? settings.effort : defaultAnalysisSettings.effort });
+            }}>
+            {Object.entries(analysisModels).map(([id, model]) => <MenuItem key={id} value={id}>{model.label}</MenuItem>)}
+          </TextField>
+          <TextField select size="small" label="推論レベル" value={settings.effort} disabled={Boolean(busy)}
+            onChange={(event) => setSettings({ ...settings, effort: event.target.value as ReasoningEffort })}>
+            {analysisModels[settings.model].efforts.map((effort) => <MenuItem key={effort} value={effort}>{reasoningLabels[effort]}</MenuItem>)}
+          </TextField>
         </div>
         <div className="source-preview-layout">
           <nav className="source-preview-files" aria-label="送信するファイル">
@@ -494,10 +510,11 @@ function AnalysisReview({ id, repoId, title, go, onBack, onRetry }: {
     <ErrorNotice message={error} />
   </section>;
   if (!analysis.result) return <ErrorNotice message="解析結果が見つかりません。" />;
-  const { findings, questions } = analysis.result;
+  const { findings, questions, omitted } = analysis.result;
   return <>
     <section className="panel workspace-panel">
       <div className="workspace-heading"><div><h2>解析結果</h2><p>文書とコードから読み取れた内容と、その根拠を確認します。</p></div></div>
+      {omitted && <Alert severity="warning">検証できなかった解析項目 {omitted.findings} 件、出題案 {omitted.questions} 件を除外しました。</Alert>}
       {!findings.length && <Alert severity="info">選んだ範囲から根拠を付けられる項目が見つかりませんでした。</Alert>}
       <div className="analysis-items">{findings.map((item) => <article className="analysis-item" key={item.id}>
         <Tone tone={item.kind === 'Discrepancy' ? 'amber' : item.kind === 'Undetermined' ? 'neutral' : 'blue'}>{findingLabels[item.kind]}</Tone>

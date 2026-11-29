@@ -6,18 +6,18 @@ import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
-import { generate, generateIssueDraft } from './analysis.js';
+import { generate, generateIssueDraft, readAnalysisSettings } from './analysis.js';
 import { Issues } from './issues.js';
 import {
   normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources, readSourceExclusions, requireIncludedSources,
 } from './git.js';
-import { defaultProjectId } from '../shared/contracts.js';
-import type { AnalysisJob, AnalysisResult, Repository, SelectedSource } from '../shared/contracts.js';
+import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
+import type { AnalysisJob, AnalysisResult, AnalysisSettings, Repository, SelectedSource } from '../shared/contracts.js';
 import { readDiagram, renderPlantUml } from './diagram.js';
 
 interface AppOptions {
   dataDir: string;
-  generateAnalysis?: (sources: SelectedSource[]) => Promise<AnalysisResult>;
+  generateAnalysis?: (sources: SelectedSource[], settings: AnalysisSettings) => Promise<AnalysisResult>;
   draftIssue?: typeof generateIssueDraft;
   issueFetch?: typeof fetch;
 }
@@ -148,18 +148,20 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
     const repo = repositoryFrom(req);
     res.json(store.listAnalyses(repo.id));
   });
-  function startAnalysis(project: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[]): AnalysisJob {
+  function startAnalysis(project: string, repoId: string, commit: string, sources: SelectedSource[], settings: AnalysisSettings): AnalysisJob {
     requireIncludedSources(sources, store.sourceExclusions(project));
+    const usesDefault = settings.model === defaultAnalysisSettings.model && settings.effort === defaultAnalysisSettings.effort;
+    const fingerprint = createHash('sha256').update(JSON.stringify({ commit, sources, settings: usesDefault ? undefined : settings })).digest('hex');
     const existing = store.findAnalysis(repoId, fingerprint);
     if (existing) return existing;
     requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
     analyzing = true;
     try {
       const id = randomUUID();
-      store.createAnalysis(id, repoId, commit, fingerprint, sources);
+      store.createAnalysis(id, repoId, commit, fingerprint, sources, settings);
       void (async () => {
         try {
-          store.finishAnalysis(id, await generateAnalysis(sources));
+          store.finishAnalysis(id, await generateAnalysis(sources, settings));
         } catch (error) {
           if (!(error instanceof Problem)) console.error('Analysis failed', fields(error).name);
           store.finishAnalysis(id, null, error instanceof Problem ? error.message : '解析中にエラーが発生しました。');
@@ -176,19 +178,19 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
   app.post('/api/repositories/:id/analyses', async (req, res) => {
     const project = projectId(req);
     const repo = store.repository(req.params.id, project);
-    const { commit, selections, confirmed } = fields(req.body);
+    const { commit, selections, confirmed, settings } = fields(req.body);
     requireThat(confirmed === true, 'Codexへ送る資料を確認してください。');
     requireThat(typeof commit === 'string', 'コミットSHAが不正です。');
+    const analysisSettings = readAnalysisSettings(settings);
     const { sources } = await selectSources(gitRoot, repo.id, commit, selections, store.sourceExclusions(project));
-    const fingerprint = createHash('sha256').update(JSON.stringify({ commit, sources })).digest('hex');
-    res.status(202).json(startAnalysis(project, repo.id, commit, fingerprint, sources));
+    res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings));
   });
   app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id, projectId(req))));
   app.post('/api/analyses/:id/retry', (req, res) => {
     const project = projectId(req);
     const input = store.analysisInput(req.params.id, project);
     requireThat(input.state === 'failed' && req.body?.confirmed === true, '再送する資料を確認してください。');
-    res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.fingerprint, input.sources));
+    res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.sources, input.settings));
   });
   app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body, projectId(req))));
   app.get('/api/sets', (req, res) => res.json(store.sets(projectId(req))));

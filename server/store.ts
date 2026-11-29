@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { requireThat, missing, cleaned, fields, includes } from './common.js';
 import { sampleSetId, sampleSessionId, sampleQuestions } from './sample.js';
 import { readDiagram } from './diagram.js';
-import { feedbackTypes, statuses, discoveryPriorities, causes, defaultProjectId } from '../shared/contracts.js';
+import { feedbackTypes, statuses, discoveryPriorities, causes, defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
 import type {
-  Analysis, AnalysisJob, AnalysisResult, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
+  Analysis, AnalysisJob, AnalysisResult, AnalysisSettings, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
   Diagram, IssueConnection, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
 } from '../shared/contracts.js';
 
@@ -15,8 +15,8 @@ const parse = <T>(data: string): T => JSON.parse(data) as T;
 interface AnalysisInput {
   repoId: string;
   commitSha: string;
-  fingerprint: string;
   sources: string;
+  settings: string | null;
   state: AnalysisState;
 }
 type AnalysisRow = Omit<Analysis, 'commit' | 'result'> & { commitSha: string; result: string | null };
@@ -54,7 +54,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS analyses (
         id TEXT PRIMARY KEY, repoId TEXT NOT NULL REFERENCES repositories(id), commitSha TEXT NOT NULL,
         fingerprint TEXT NOT NULL, state TEXT NOT NULL, sources TEXT NOT NULL, result TEXT, error TEXT,
-        createdAt TEXT NOT NULL
+        createdAt TEXT NOT NULL, settings TEXT
       );
       CREATE INDEX IF NOT EXISTS analyses_source ON analyses(repoId, fingerprint, state);
       CREATE TABLE IF NOT EXISTS quest_sets (
@@ -104,6 +104,9 @@ export class Store {
       .run('起動し直したため、前回の解析は中断されました。');
     this.transaction(() => {
       this.migrateSourceExclusions();
+      if (!this.db.prepare('PRAGMA table_info(analyses)').all().some(({ name }) => name === 'settings')) {
+        this.db.exec('ALTER TABLE analyses ADD COLUMN settings TEXT');
+      }
       if (!this.db.prepare('PRAGMA table_info(discoveries)').all().some(({ name }) => name === 'priority')) {
         this.db.exec(`ALTER TABLE discoveries ADD COLUMN ${discoveryPriorityColumn}`);
       }
@@ -265,9 +268,10 @@ export class Store {
       AND state IN ('running', 'succeeded') ORDER BY createdAt DESC LIMIT 1`).get(repoId, fingerprint) as AnalysisJob | undefined;
   }
 
-  createAnalysis(id: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[]) {
-    this.db.prepare('INSERT INTO analyses VALUES (?, ?, ?, ?, ?, ?, null, null, ?)')
-      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now());
+  createAnalysis(id: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[], settings = defaultAnalysisSettings) {
+    this.db.prepare(`INSERT INTO analyses (id, repoId, commitSha, fingerprint, state, sources, createdAt, settings)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now(), JSON.stringify(settings));
   }
 
   finishAnalysis(id: string, result: AnalysisResult | null, error?: string) {
@@ -292,11 +296,12 @@ export class Store {
   }
 
   analysisInput(id: string, projectId: string) {
-    const row = this.db.prepare(`SELECT repoId, commitSha, fingerprint, sources, state FROM analyses
+    const row = this.db.prepare(`SELECT repoId, commitSha, sources, state, settings FROM analyses
       JOIN repositories ON repositories.id = analyses.repoId WHERE analyses.id = ? AND repositories.projectId = ?`)
       .get(id, projectId) as AnalysisInput | undefined;
     if (!row) throw missing('解析結果が見つかりません。');
-    return { ...row, sources: parse<SelectedSource[]>(row.sources) };
+    return { ...row, sources: parse<SelectedSource[]>(row.sources),
+      settings: row.settings ? parse<AnalysisSettings>(row.settings) : defaultAnalysisSettings };
   }
 
   approve(id: string, rawInput: unknown, projectId: string) {
