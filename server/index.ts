@@ -7,22 +7,25 @@ import { fileURLToPath } from 'node:url';
 import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
 import { generate, generateIssueDraft, readAnalysisSettings } from './analysis.js';
+import { generateRepositoryAnalysis } from './repository-analysis.js';
 import { Issues } from './issues.js';
 import {
   normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources, readSourceExclusions, requireIncludedSources,
+  collectRepositorySources, repositoryAnalysisScope,
 } from './git.js';
 import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
-import type { AnalysisJob, AnalysisResult, AnalysisSettings, Repository, SelectedSource } from '../shared/contracts.js';
+import type { AnalysisCoverage, AnalysisJob, AnalysisResult, AnalysisSettings, Repository, SelectedSource } from '../shared/contracts.js';
 import { readDiagram, renderPlantUml } from './diagram.js';
 
 interface AppOptions {
   dataDir: string;
   generateAnalysis?: (sources: SelectedSource[], settings: AnalysisSettings) => Promise<AnalysisResult>;
+  analyzeRepository?: (sources: SelectedSource[], settings: AnalysisSettings) => Promise<AnalysisResult>;
   draftIssue?: typeof generateIssueDraft;
   issueFetch?: typeof fetch;
 }
 
-export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = generateIssueDraft, issueFetch }: AppOptions) {
+export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepository = generateRepositoryAnalysis, draftIssue = generateIssueDraft, issueFetch }: AppOptions) {
   mkdirSync(dataDir, { recursive: true });
   const gitRoot = join(dataDir, 'git');
   mkdirSync(gitRoot, { recursive: true });
@@ -144,24 +147,33 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
     requireIncludedSources(preview.sources, store.sourceExclusions(project));
     res.json(preview);
   });
+  app.get('/api/repositories/:id/analysis-scope', async (req, res) => {
+    const project = projectId(req);
+    const repo = store.repository(req.params.id, project);
+    res.json(await repositoryAnalysisScope(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project)));
+  });
   app.get('/api/repositories/:id/analyses', (req, res) => {
     const repo = repositoryFrom(req);
     res.json(store.listAnalyses(repo.id));
   });
-  function startAnalysis(project: string, repoId: string, commit: string, sources: SelectedSource[], settings: AnalysisSettings): AnalysisJob {
+  function startAnalysis(project: string, repoId: string, commit: string, sources: SelectedSource[], settings: AnalysisSettings, coverage?: AnalysisCoverage): AnalysisJob {
     requireIncludedSources(sources, store.sourceExclusions(project));
     const usesDefault = settings.model === defaultAnalysisSettings.model && settings.effort === defaultAnalysisSettings.effort;
-    const fingerprint = createHash('sha256').update(JSON.stringify({ commit, sources, settings: usesDefault ? undefined : settings })).digest('hex');
-    const existing = store.findAnalysis(repoId, fingerprint);
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      commit, sources, settings: usesDefault ? undefined : settings, coverage, questionScope: 'external-v1',
+    })).digest('hex');
+    const existing = store.findAnalysis(repoId, fingerprint, Boolean(coverage));
     if (existing) return existing;
     requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
     analyzing = true;
     try {
       const id = randomUUID();
-      store.createAnalysis(id, repoId, commit, fingerprint, sources, settings);
+      store.createAnalysis(id, repoId, commit, fingerprint, sources, settings, coverage);
       void (async () => {
         try {
-          store.finishAnalysis(id, await generateAnalysis(sources, settings));
+          const result = coverage ? { ...await analyzeRepository(sources, settings), coverage } : await generateAnalysis(sources, settings);
+          if (coverage) store.finishAndRegisterAnalysis(id, project, result);
+          else store.finishAnalysis(id, result);
         } catch (error) {
           if (!(error instanceof Problem)) console.error('Analysis failed', fields(error).name);
           store.finishAnalysis(id, null, error instanceof Problem ? error.message : '解析中にエラーが発生しました。');
@@ -182,15 +194,23 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
     requireThat(confirmed === true, 'Codexへ送る資料を確認してください。');
     requireThat(typeof commit === 'string', 'コミットSHAが不正です。');
     const analysisSettings = readAnalysisSettings(settings);
+    if (selections === undefined) {
+      requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
+      const { sources, coverage } = await collectRepositorySources(gitRoot, repo.id, commit, store.sourceExclusions(project));
+      res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings, coverage));
+      return;
+    }
     const { sources } = await selectSources(gitRoot, repo.id, commit, selections, store.sourceExclusions(project));
     res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings));
   });
   app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id, projectId(req))));
+  app.get('/api/analyses/:id/registration', (req, res) => res.json(store.analysisRegistration(req.params.id, projectId(req))));
+  app.post('/api/analyses/:id/registration', (req, res) => res.json(store.registerExistingAnalysis(req.params.id, projectId(req))));
   app.post('/api/analyses/:id/retry', (req, res) => {
     const project = projectId(req);
     const input = store.analysisInput(req.params.id, project);
     requireThat(input.state === 'failed' && req.body?.confirmed === true, '再送する資料を確認してください。');
-    res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.sources, input.settings));
+    res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.sources, input.settings, input.coverage));
   });
   app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body, projectId(req))));
   app.get('/api/sets', (req, res) => res.json(store.sets(projectId(req))));
@@ -198,6 +218,9 @@ export function makeApp({ dataDir, generateAnalysis = generate, draftIssue = gen
   app.get('/api/sessions/:id', (req, res) => res.json(store.session(req.params.id, projectId(req))));
   app.put('/api/sessions/:id/questions/:question/answer', (req, res) => {
     res.json(store.answer(req.params.id, req.params.question, req.body?.selected, projectId(req)));
+  });
+  app.put('/api/sessions/:id/questions/:question/skip', (req, res) => {
+    res.json(store.skip(req.params.id, req.params.question, projectId(req)));
   });
   app.put('/api/sessions/:id/questions/:question/feedback', (req, res) => {
     res.json(store.recordFeedback(req.params.id, req.params.question, req.body, projectId(req)));

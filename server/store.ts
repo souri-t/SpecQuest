@@ -5,7 +5,7 @@ import { sampleSetId, sampleSessionId, sampleQuestions } from './sample.js';
 import { readDiagram } from './diagram.js';
 import { feedbackTypes, statuses, discoveryPriorities, causes, defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
 import type {
-  Analysis, AnalysisJob, AnalysisResult, AnalysisSettings, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
+  Analysis, AnalysisCoverage, AnalysisJob, AnalysisRegistration, AnalysisResult, AnalysisSettings, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
   Diagram, IssueConnection, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
 } from '../shared/contracts.js';
 
@@ -17,6 +17,7 @@ interface AnalysisInput {
   commitSha: string;
   sources: string;
   settings: string | null;
+  coverage: string | null;
   state: AnalysisState;
 }
 type AnalysisRow = Omit<Analysis, 'commit' | 'result'> & { commitSha: string; result: string | null };
@@ -54,7 +55,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS analyses (
         id TEXT PRIMARY KEY, repoId TEXT NOT NULL REFERENCES repositories(id), commitSha TEXT NOT NULL,
         fingerprint TEXT NOT NULL, state TEXT NOT NULL, sources TEXT NOT NULL, result TEXT, error TEXT,
-        createdAt TEXT NOT NULL, settings TEXT
+        createdAt TEXT NOT NULL, settings TEXT, coverage TEXT
       );
       CREATE INDEX IF NOT EXISTS analyses_source ON analyses(repoId, fingerprint, state);
       CREATE TABLE IF NOT EXISTS quest_sets (
@@ -107,6 +108,9 @@ export class Store {
       if (!this.db.prepare('PRAGMA table_info(analyses)').all().some(({ name }) => name === 'settings')) {
         this.db.exec('ALTER TABLE analyses ADD COLUMN settings TEXT');
       }
+      if (!this.db.prepare('PRAGMA table_info(analyses)').all().some(({ name }) => name === 'coverage')) {
+        this.db.exec('ALTER TABLE analyses ADD COLUMN coverage TEXT');
+      }
       if (!this.db.prepare('PRAGMA table_info(discoveries)').all().some(({ name }) => name === 'priority')) {
         this.db.exec(`ALTER TABLE discoveries ADD COLUMN ${discoveryPriorityColumn}`);
       }
@@ -117,7 +121,19 @@ export class Store {
       if (seeded.changes) this.db.prepare('INSERT INTO sessions (id, setId, startedAt) VALUES (?, ?, ?)')
         .run(sampleSessionId, sampleSetId, now());
       else this.addSampleDiagrams();
+      this.backfillIncorrectAnswers();
     });
+  }
+
+  private backfillIncorrectAnswers() {
+    const missing = this.db.prepare(`SELECT feedback.sessionId, feedback.questionId, sessions.startedAt
+      FROM feedback JOIN responses USING (sessionId, questionId)
+      JOIN sessions ON sessions.id = feedback.sessionId JOIN quest_sets ON quest_sets.id = sessions.setId
+      JOIN json_each(quest_sets.questions) AS question ON json_extract(question.value, '$.id') = feedback.questionId
+      LEFT JOIN discoveries USING (sessionId, questionId)
+      WHERE discoveries.id IS NULL AND responses.selected <> json_extract(question.value, '$.correctIndex')`)
+      .all() as unknown as { sessionId: string; questionId: string; startedAt: string }[];
+    for (const { sessionId, questionId, startedAt } of missing) this.addDiscovery(sessionId, questionId, startedAt);
   }
 
   private addSampleDiagrams() {
@@ -263,20 +279,53 @@ export class Store {
       ON CONFLICT(repoId) DO UPDATE SET config = excluded.config`).run(repoId, JSON.stringify(connection));
   }
 
-  findAnalysis(repoId: string, fingerprint: string): AnalysisJob | undefined {
+  findAnalysis(repoId: string, fingerprint: string, requireQuestions = false): AnalysisJob | undefined {
     return this.db.prepare(`SELECT id, state FROM analyses WHERE repoId = ? AND fingerprint = ?
-      AND state IN ('running', 'succeeded') ORDER BY createdAt DESC LIMIT 1`).get(repoId, fingerprint) as AnalysisJob | undefined;
+      AND (state = 'running' OR (state = 'succeeded' AND (? = 0 OR json_array_length(result, '$.questions') > 0)))
+      ORDER BY createdAt DESC LIMIT 1`).get(repoId, fingerprint, Number(requireQuestions)) as AnalysisJob | undefined;
   }
 
-  createAnalysis(id: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[], settings = defaultAnalysisSettings) {
-    this.db.prepare(`INSERT INTO analyses (id, repoId, commitSha, fingerprint, state, sources, createdAt, settings)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now(), JSON.stringify(settings));
+  createAnalysis(id: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[], settings = defaultAnalysisSettings, coverage?: AnalysisCoverage) {
+    this.db.prepare(`INSERT INTO analyses (id, repoId, commitSha, fingerprint, state, sources, createdAt, settings, coverage)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now(), JSON.stringify(settings), coverage ? JSON.stringify(coverage) : null);
   }
 
   finishAnalysis(id: string, result: AnalysisResult | null, error?: string) {
     this.db.prepare('UPDATE analyses SET state = ?, result = ?, error = ? WHERE id = ?')
       .run(error ? 'failed' : 'succeeded', result ? JSON.stringify(result) : null, error ?? null, id);
+  }
+
+  finishAndRegisterAnalysis(id: string, projectId: string, result: AnalysisResult) {
+    this.transaction(() => {
+      this.finishAnalysis(id, result);
+      this.registerCompletedAnalysis(id, projectId);
+    });
+  }
+
+  analysisRegistration(id: string, projectId: string): AnalysisRegistration {
+    const row = this.db.prepare(`SELECT analyses.id, analyses.repoId, state, error, quest_sets.id AS setId,
+      COALESCE(json_array_length(quest_sets.questions), 0) AS registeredCount,
+      (state = 'succeeded' AND quest_sets.id IS NULL AND COALESCE(json_array_length(result, '$.questions'), 0) > 0) AS pendingRegistration
+      FROM analyses JOIN repositories ON repositories.id = analyses.repoId
+      LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND repositories.projectId = ?`)
+      .get(id, projectId) as (Omit<AnalysisRegistration, 'pendingRegistration'> & { pendingRegistration: number }) | undefined;
+    if (!row) throw missing('解析結果が見つかりません。');
+    return { ...row, pendingRegistration: Boolean(row.pendingRegistration) };
+  }
+
+  registerExistingAnalysis(id: string, projectId: string): AnalysisRegistration {
+    return this.transaction(() => {
+      this.registerCompletedAnalysis(id, projectId);
+      return this.analysisRegistration(id, projectId);
+    });
+  }
+
+  private registerCompletedAnalysis(id: string, projectId: string) {
+    const analysis = this.analysis(id, projectId);
+    if (analysis.setId || analysis.state !== 'succeeded' || !analysis.result?.questions.length) return;
+    const title = Array.from(repositoryName(analysis.url)).slice(0, 85).join('') + ' · ' + analysis.commit.slice(0, 10);
+    this.insertQuestSet(analysis, projectId, title, analysis.result.questions);
   }
 
   listAnalyses(repoId: string): AnalysisSummary[] {
@@ -286,7 +335,7 @@ export class Store {
   }
 
   analysis(id: string, projectId: string): Analysis {
-    const row = this.db.prepare(`SELECT analyses.*, repositories.url, quest_sets.id as setId
+    const row = this.db.prepare(`SELECT analyses.id, repoId, commitSha, state, result, error, analyses.createdAt, repositories.url, quest_sets.id AS setId
       FROM analyses JOIN repositories ON repositories.id = analyses.repoId
       LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND repositories.projectId = ?`)
       .get(id, projectId) as AnalysisRow | undefined;
@@ -296,12 +345,13 @@ export class Store {
   }
 
   analysisInput(id: string, projectId: string) {
-    const row = this.db.prepare(`SELECT repoId, commitSha, sources, state, settings FROM analyses
+    const row = this.db.prepare(`SELECT repoId, commitSha, sources, state, settings, coverage FROM analyses
       JOIN repositories ON repositories.id = analyses.repoId WHERE analyses.id = ? AND repositories.projectId = ?`)
       .get(id, projectId) as AnalysisInput | undefined;
     if (!row) throw missing('解析結果が見つかりません。');
     return { ...row, sources: parse<SelectedSource[]>(row.sources),
-      settings: row.settings ? parse<AnalysisSettings>(row.settings) : defaultAnalysisSettings };
+      settings: row.settings ? parse<AnalysisSettings>(row.settings) : defaultAnalysisSettings,
+      coverage: row.coverage ? parse<AnalysisCoverage>(row.coverage) : undefined };
   }
 
   approve(id: string, rawInput: unknown, projectId: string) {
@@ -317,25 +367,28 @@ export class Store {
       requireThat(analysis.state === 'succeeded' && result && indexes.every((index: unknown): index is number =>
         typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < result.questions.length),
       '承認できる出題案を選択してください。');
-      const origin: QuestOrigin = { kind: 'git', name: repositoryName(analysis.url), url: analysis.url,
-        commit: analysis.commit, repoId: analysis.repoId };
       const overrides = this.diagramOverrides(input.diagrams, indexes);
       const drafts = result.questions.map((question, index) => overrides.has(index)
         ? { ...question, diagram: overrides.get(index) }
         : question);
-      const questions: Question[] = [...indexes].sort((first, second) => first - second).map((index) => {
-        const question = drafts[index];
-        const topic = result.findings.find((finding) => finding.id === question.analysisId)?.title ?? title;
-        return { ...question, topic, id: randomUUID() };
-      });
-      const setId = randomUUID();
-      this.db.prepare(`INSERT INTO quest_sets
-        (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(setId, title, JSON.stringify(origin), JSON.stringify(questions), id, now(), projectId);
+      const setId = this.insertQuestSet(analysis, projectId, title, [...indexes].sort((a, b) => a - b).map((index) => drafts[index]));
       if (overrides.size) this.db.prepare('UPDATE analyses SET result = ? WHERE id = ?')
         .run(JSON.stringify({ ...result, questions: drafts }), id);
       return { setId };
     });
+  }
+
+  private insertQuestSet(analysis: Analysis, projectId: string, title: string, drafts: AnalysisResult['questions']) {
+    const origin: QuestOrigin = { kind: 'git', name: repositoryName(analysis.url), url: analysis.url,
+      commit: analysis.commit, repoId: analysis.repoId };
+    const questions: Question[] = drafts.map((draft) => ({
+      ...draft, id: randomUUID(), topic: analysis.result?.findings.find(({ id }) => id === draft.analysisId)?.title ?? title,
+    }));
+    const setId = randomUUID();
+    this.db.prepare(`INSERT INTO quest_sets
+      (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(setId, title, JSON.stringify(origin), JSON.stringify(questions), analysis.id, now(), projectId);
+    return setId;
   }
 
   private diagramOverrides(input: unknown, indexes: number[]) {
@@ -378,15 +431,15 @@ export class Store {
     const { row, questions, origin } = this.sessionData(id, projectId);
     const question = questions[row.position];
     const count = this.db.prepare('SELECT COUNT(*) AS total FROM discoveries WHERE sessionId = ?').get(id)?.total;
-    const feedback = this.db.prepare('SELECT questionId, type, detail FROM feedback WHERE sessionId = ? AND detail <> ?')
-      .all(id, '') as unknown as { questionId: string; type: FeedbackType; detail: string }[];
-    const comments = new Map(feedback.map((item) => [item.questionId, item]));
+    const feedback = this.db.prepare('SELECT questionId, type, detail FROM feedback WHERE sessionId = ?')
+      .all(id) as unknown as { questionId: string; type: FeedbackType; detail: string }[];
+    const comments = new Map(feedback.filter(({ detail }) => detail !== '').map((item) => [item.questionId, item]));
     const reflections: Reflection[] = questions.flatMap(({ id: questionId, prompt }) => {
       const item = comments.get(questionId);
       return item ? [{ questionId, prompt, type: item.type, comment: item.detail }] : [];
     });
     const progress = { id, setId: row.setId, title: row.title, origin, position: row.position, total: questions.length,
-      discoveries: Number(count ?? 0), reflections };
+      discoveries: Number(count ?? 0), skipped: Math.max(0, row.position - feedback.length), reflections };
     if (row.complete || !question) return { ...progress, complete: true, question: null, selected: null };
     const response = this.response(id, question.id);
     if (response) return { ...progress, complete: false, question, selected: response.selected };
@@ -422,6 +475,20 @@ export class Store {
     });
   }
 
+  skip(id: string, questionId: string, projectId: string) {
+    return this.transaction(() => {
+      const { row, questions } = this.sessionData(id, projectId);
+      const position = questions.findIndex((question) => question.id === questionId);
+      requireThat(position >= 0 && position <= row.position, '現在の問題をスキップしてください。', 409);
+      requireThat(!this.response(id, questionId), '回答はすでに確定しています。', 409);
+      if (position === row.position) {
+        requireThat(!row.complete, '現在の問題をスキップしてください。', 409);
+        this.advanceSession(id, row.position, questions.length);
+      }
+      return this.session(id, projectId);
+    });
+  }
+
   recordFeedback(id: string, questionId: string, rawInput: unknown, projectId: string) {
     const input = fields(rawInput);
     const type = input.type;
@@ -439,18 +506,27 @@ export class Store {
           '認識の確認はすでに保存されています。', 409);
         return this.session(id, projectId);
       }
-      requireThat(!row.complete && questions[row.position]?.id === questionId && this.response(id, questionId),
+      const question = questions[row.position];
+      const response = this.response(id, questionId);
+      requireThat(!row.complete && question?.id === questionId && response,
         '先に現在の問題に回答してください。', 409);
       this.db.prepare('INSERT INTO feedback VALUES (?, ?, ?, ?, ?, ?)').run(id, questionId, type, recognition, detail, evidence);
-      if (['RecognitionMismatch', 'Discomfort'].includes(type)) {
-        const timestamp = now();
-        this.db.prepare(`INSERT INTO discoveries (id, sessionId, questionId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)`)
-          .run(randomUUID(), id, questionId, timestamp, timestamp);
+      if (response.selected !== question.correctIndex || type === 'RecognitionMismatch' || type === 'Discomfort') {
+        this.addDiscovery(id, questionId);
       }
-      const next = row.position + 1;
-      this.db.prepare('UPDATE sessions SET position = ?, complete = ? WHERE id = ?').run(next, Number(next === questions.length), id);
+      this.advanceSession(id, row.position, questions.length);
       return this.session(id, projectId);
     });
+  }
+
+  private addDiscovery(sessionId: string, questionId: string, createdAt = now()) {
+    this.db.prepare(`INSERT INTO discoveries (id, sessionId, questionId, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)`)
+      .run(randomUUID(), sessionId, questionId, createdAt, now());
+  }
+
+  private advanceSession(id: string, position: number, total: number) {
+    const next = position + 1;
+    this.db.prepare('UPDATE sessions SET position = ?, complete = ? WHERE id = ?').run(next, Number(next === total), id);
   }
 
   discoveries(projectId: string): Discovery[] {
@@ -482,7 +558,9 @@ export class Store {
   }
 
   private discoveryRows(id?: string) {
-    return this.db.prepare(`SELECT discoveries.*, feedback.type, feedback.recognition, feedback.detail,
+    return this.db.prepare(`SELECT discoveries.*,
+      CASE WHEN feedback.type IN ('RecognitionMismatch', 'Discomfort') THEN feedback.type ELSE 'IncorrectAnswer' END AS type,
+      feedback.recognition, feedback.detail,
       feedback.evidence AS userEvidence, responses.selected, quest_sets.title, quest_sets.origin, quest_sets.questions
       FROM discoveries JOIN feedback USING (sessionId, questionId) JOIN responses USING(sessionId, questionId)
       JOIN sessions ON sessions.id = discoveries.sessionId JOIN quest_sets ON quest_sets.id = sessions.setId

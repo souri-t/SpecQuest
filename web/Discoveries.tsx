@@ -32,13 +32,14 @@ export function Discoveries({ go }: { go: Navigate }) {
   }
 
   return <>
-    <Heading label="Discovery Log" title="発見事項台帳" description="Questで見つけた認識差異や違和感を確認し、対応を記録します。" />
+    <Heading label="Discovery Log" title="発見事項台帳" description="Questの不正解、認識差異、違和感を確認し、対応を記録します。" />
     <ErrorNotice message={error} />
     {!items && !error && <CircularProgress size={25} aria-label="読み込み中" />}
     {items && <>
       <section className="metric-grid" aria-label="発見事項の件数">
         {([['認識差異', items.filter((item) => item.type === 'RecognitionMismatch').length, 'git'],
           ['違和感', items.filter((item) => item.type === 'Discomfort').length, 'light'],
+          ['不正解', items.filter((item) => item.type === 'IncorrectAnswer').length, 'log'],
           ['解消済み', items.filter((item) => item.status === 'Resolved').length, 'check']] as const).map(([label, value, icon]) =>
           <div className="panel metric" key={label}><span className="tile-icon small"><Icon name={icon} size={19} /></span>
             <div><span>{label}</span><strong>{value}<small> 件</small></strong></div></div>)}
@@ -67,7 +68,7 @@ export function Discoveries({ go }: { go: Navigate }) {
         {!visible.length && <div className="empty-state inline-empty">
           <span className="tile-icon"><Icon name="log" size={25} /></span>
           <h3>{items.length ? '条件に合う発見事項がありません' : '発見事項はまだありません'}</h3>
-          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questの回答後に、認識差異や違和感を保存するとここに表示されます。'}</p>
+          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questの振り返りを保存すると、不正解、認識差異、違和感がここに表示されます。'}</p>
           {!items.length && <Button variant="outlined" onClick={() => go('/quest')}>Questを開く</Button>}
         </div>}
         {visible.map((item) => <button type="button" className="log-row" onClick={() => setDetail(item)} key={item.id}>

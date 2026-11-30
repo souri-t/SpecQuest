@@ -1,6 +1,6 @@
 export const feedbackTypes = ['Recognized', 'NewAwareness', 'RecognitionMismatch', 'Discomfort'] as const;
 export type FeedbackType = typeof feedbackTypes[number];
-export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' | 'Discomfort'>;
+export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' | 'Discomfort'> | 'IncorrectAnswer';
 
 export const statuses = ['Pending', 'Investigating', 'Resolved'] as const;
 export type DiscoveryStatus = typeof statuses[number];
@@ -116,6 +116,15 @@ export interface SourceTree {
   included: SourceFile[];
   omitted: { path: string; reason: string }[];
 }
+export interface RepositoryAnalysisScope extends SourceTree {
+  testFiles: number;
+}
+export interface AnalysisCoverage {
+  files: number;
+  testFiles: number;
+  excludedFiles: number;
+  unreadable: SourceTree['omitted'];
+}
 
 export const defaultProjectId = 'default';
 export interface Project {
@@ -161,6 +170,7 @@ export interface AnalysisResult {
   findings: Finding[];
   questions: QuestionDraft[];
   omitted?: { findings: number; questions: number };
+  coverage?: AnalysisCoverage;
 }
 export type AnalysisState = 'running' | 'succeeded' | 'failed';
 export interface AnalysisSummary {
@@ -175,6 +185,10 @@ export interface Analysis extends AnalysisSummary {
   url: string;
   result: AnalysisResult | null;
   error: string | null;
+}
+export interface AnalysisRegistration extends Pick<Analysis, 'id' | 'repoId' | 'state' | 'setId' | 'error'> {
+  registeredCount: number;
+  pendingRegistration: boolean;
 }
 export interface AnalysisJob { id: string; state: AnalysisState }
 
@@ -205,6 +219,7 @@ interface SessionProgress {
   position: number;
   total: number;
   discoveries: number;
+  skipped: number;
   reflections: Reflection[];
 }
 export type Session = SessionProgress & (

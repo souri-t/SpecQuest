@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, CircularProgress, TextField } from '@mui/material';
+import { Alert, Button, CircularProgress, TextField } from '@mui/material';
 import { api, ErrorNotice, errorMessage, Evidence, feedbackOptions, Heading, Icon, letters, Tone } from './ui';
 import { DiagramFigure } from './Diagrams';
 import type { FeedbackType, Navigate, QuestSet, Reflection, Session, SessionReference } from '../shared/contracts';
@@ -83,24 +83,28 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
   const [evidence, setEvidence] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [discoverySaved, setDiscoverySaved] = useState(false);
   const focus = useRef<HTMLElement | null>(null);
   const rememberFocus = (element: HTMLElement | null) => { focus.current = element; };
   const actionTaken = useRef(false);
   const revealed = selected !== null;
+  const correct = revealed && selected === question.correctIndex;
   const needsDetail = ['RecognitionMismatch', 'Discomfort'].includes(type);
 
   useEffect(() => {
     if (actionTaken.current) focus.current?.focus();
   }, [question?.id, revealed, complete]);
 
-  function submit(stage: 'answer' | 'feedback', body: object) {
-    if (!question) return;
+  function submit(stage: 'answer' | 'feedback' | 'skip', body: object) {
+    if (!question || busy) return;
     setBusy(true);
     setError('');
+    setDiscoverySaved(false);
     actionTaken.current = true;
     return api<Session>('/sessions/' + session.id + '/questions/' + question.id + '/' + stage, 'PUT', body)
       .then((value) => {
-        if (stage === 'feedback') {
+        if (stage === 'feedback' && value.discoveries > session.discoveries) setDiscoverySaved(true);
+        if (stage !== 'answer') {
           setChoice(null); setType(''); setRecognition(''); setComment(''); setEvidence('');
         }
         setSession(value);
@@ -113,10 +117,15 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
     <Heading label="Quest" title="仕様を確かめる" description="回答のあとに、自分の認識と資料の内容を照らし合わせます。">
       <Button variant="outlined" size="small" startIcon={<Icon name="layers" size={17} />} onClick={() => go('/quest')}>Quest一覧</Button>
     </Heading>
+    {discoverySaved && <Alert severity="success" className="discovery-saved"
+      action={<Button color="inherit" size="small" onClick={() => go('/discoveries')}>台帳を開く</Button>}>
+      発見事項台帳に登録しました。
+    </Alert>}
     {complete ? <section className="panel completion">
       <span className="tile-icon"><Icon name="check" size={27} /></span>
       <h2 tabIndex={-1} ref={rememberFocus}>{title}の確認が完了しました</h2>
-      <p>{total}問の認識を確認し、{session.discoveries}件の発見事項を記録しました。</p>
+      <p>{total - session.skipped}問の認識を確認しました。{session.skipped > 0 && <>スキップ {session.skipped}問。 </>}
+        発見事項 {session.discoveries}件。</p>
       <div className="button-row"><Button variant="contained" onClick={() => go('/discoveries')}>Discovery Logを開く</Button>
         <Button variant="outlined" onClick={() => go('/quest')}>Quest一覧に戻る</Button></div>
     </section> : <div className="quest-layout">
@@ -126,7 +135,7 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             {origin.kind === 'sample' && <><Icon name="chevron" size={14} /><span>{question.topic}</span></>}</div>
           <span className="question-count">{position + 1} <span>/ {total} 問</span></span>
         </div>
-        <div className="segments" role="progressbar" aria-label="確認済みの問題" aria-valuenow={position} aria-valuemin={0} aria-valuemax={total}>
+        <div className="segments" role="progressbar" aria-label="Questの進捗" aria-valuenow={position} aria-valuemin={0} aria-valuemax={total}>
           {Array.from({ length: total }, (_, i) => <span className={i < position ? 'is-done' : i === position ? 'is-current' : ''} key={i} />)}
         </div>
         <h2 id="question-heading" tabIndex={-1} ref={revealed ? undefined : rememberFocus}>{question.prompt}</h2>
@@ -141,14 +150,25 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             </div>
           </fieldset>
           <ErrorNotice message={error} />
-          <div className="quest-actions"><Button type="submit" variant="contained" disabled={choice === null || busy}>回答を確定</Button></div>
+          <div className="quest-actions">
+            <Button type="button" onClick={() => void submit('skip', {})} disabled={busy}>スキップ</Button>
+            <Button type="submit" variant="contained" disabled={choice === null || busy}>回答を確定</Button>
+          </div>
         </form> : <>
           <div className="result-block">
-            <h3 tabIndex={-1} ref={rememberFocus}>資料に基づく回答</h3>
+            <h3 className={correct ? 'answer-verdict answer-correct' : 'answer-verdict'} tabIndex={-1} ref={rememberFocus}>
+              {correct && <Icon name="check" />}
+              {correct ? '正解' : '不正解'}
+            </h3>
             <div className="answer-summary"><span>自分の回答</span><strong>{letters[selected]}. {question.choices[selected]}</strong></div>
-            <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>
-            <p>{question.explanation}</p>
-            <Evidence evidence={question.evidence} commit={origin.commit} />
+            {!correct && <div className="answer-summary"><span>資料の回答</span>
+              <strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong>
+            </div>}
+            <details className="answer-details" key={question.id}>
+              <summary>資料に基づく回答</summary>
+              <p>{question.explanation}</p>
+              <Evidence evidence={question.evidence} commit={origin.commit} />
+            </details>
           </div>
           <form onSubmit={(event) => {
             event.preventDefault();
@@ -158,6 +178,9 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
           }}>
             <fieldset>
               <legend className="feedback-title">自分の認識と比べてどうでしたか？</legend>
+              <p className="muted feedback-registration-note">{correct
+                ? '「認識と異なっている」「何か違う気がする」を保存すると、発見事項台帳に登録されます。'
+                : '振り返りを保存すると、この不正解が発見事項台帳に登録されます。'}</p>
               <div className="feedback-options">
                 {feedbackOptions.map(([value, label, description]) => <label className={'feedback-option' + (type === value ? ' selected' : '')} key={value}>
                   <input type="radio" name="feedback" checked={type === value} onChange={() => setType(value)} disabled={busy} />
@@ -176,7 +199,8 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             <ErrorNotice message={error} />
             <div className="quest-actions"><Button type="submit" variant="contained"
               disabled={!type || busy || (type === 'RecognitionMismatch' && !recognition.trim())}>
-              {position + 1 === total ? '保存して完了' : '保存して次の問題へ'}
+              {(!correct || needsDetail) ? (position + 1 === total ? '発見事項を登録して完了' : '発見事項を登録して次へ')
+                : (position + 1 === total ? '保存して完了' : '保存して次の問題へ')}
             </Button></div>
           </form>
         </>}

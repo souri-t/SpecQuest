@@ -4,18 +4,19 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { run, cleaned, Problem, requireThat, fields } from './common.js';
 import type { CommandOptions } from './common.js';
-import type { Repository, SourceFile, SourceKind, SourceTree, Preview, SelectedSource, Branch, CommitEntry } from '../shared/contracts.js';
+import type { AnalysisCoverage, Repository, RepositoryAnalysisScope, SourceFile, SourceKind, SourceTree, Preview, SelectedSource, Branch, CommitEntry } from '../shared/contracts.js';
 
 const askpass = fileURLToPath(new URL('../../server/git-askpass.sh', import.meta.url));
 const docxReader = fileURLToPath(new URL('./read-docx.js', import.meta.url));
 const gitFlags = ['-c', 'credential.helper=', '-c', 'http.followRedirects=false', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', '-c', 'core.hooksPath=/dev/null', '-c', 'fetch.fsckObjects=true', '-c', 'gc.auto=0'];
 const fileLimit = 8 * 1024 * 1024;
+const oversizedReason = '8 MiBを超えるファイル';
 const customExclusionReason = '解析対象の除外設定に一致';
 const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
 const formats: [SourceKind, RegExp][] = [
   ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx|puml|plantuml|mmd|mermaid)$/i],
   ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|razor|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i],
-  ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf)$/i],
+  ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf|csproj|fsproj|vbproj)$/i],
 ];
 type GitCredentials = { username: string; token: string };
 type GitFile = SourceFile & { blob: string };
@@ -166,14 +167,15 @@ export async function listTree(root: string, repoId: string, requestedCommit: un
       continue;
     }
     const reason = mode === '120000' ? 'シンボリックリンク' : type === 'commit' ? 'サブモジュール'
-      : Number(size) > fileLimit ? '8 MiBを超えるファイル' : excluded ? customExclusionReason : '対象外の形式またはパス';
+      : Number(size) > fileLimit ? oversizedReason : excluded ? customExclusionReason : '対象外の形式またはパス';
     omitted.push({ path, reason });
   }
   return { included, omitted };
 }
 
 async function readSource(root: string, repoId: string, file: GitFile): Promise<ExtractedSource> {
-  const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit });
+  const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit })
+    .catch(() => { throw new Problem(422, 'Gitから本文を読み取れませんでした。'); });
   const env = { PATH: process.env.PATH, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TMPDIR: process.env.TMPDIR };
   try {
     const digest = createHash('sha256').update(buffer).digest('hex');
@@ -200,6 +202,80 @@ async function readSource(root: string, repoId: string, file: GitFile): Promise<
 
 function normalizeText(text: string) {
   return text.replace(/\r\n?/g, '\n');
+}
+
+const testReason = 'テストコード';
+const testDirectories = /^(?:tests?|__tests__|__mocks__|e2e|testdata|testfixtures|test[_-](?:fixtures|helpers|utils)|(?:unit|integration|functional|acceptance|smoke|e2e)[_.-]?tests?|.+[._-](?:tests?|testproject|unittests|integrationtests|specs))$/i;
+const testFile = /(?:^test_[^/]+\.py$|_test\.(?:py|go|rb|dart|exs?|rs|zig|php)$|_spec\.rb$|\.(?:test|spec|cy)\.[cm]?[jt]sx?$|(?:Tests?|TestCase|Spec)\.(?:cs|fs|vb|java|kt|scala|swift|php)$|^(?:tests?\.py|conftest\.py|(?:pytest|vitest|jest|playwright|cypress|karma)(?:\.config)?\.[cm]?[jt]s)$)/;
+const dotnetProject = /\.(?:cs|fs|vb)proj$/i;
+
+function isTestPath(path: string) {
+  const parts = path.split('/');
+  const name = parts.pop() ?? '';
+  return parts.some((part) => testDirectories.test(part)) || testFile.test(name) ||
+    (dotnetProject.test(name) && /(?:^|[._-])(?:tests?|unittests|integrationtests|testproject)\./i.test(name));
+}
+
+async function automaticTree(root: string, repoId: string, commit: unknown, rules: readonly string[]) {
+  const { included, omitted } = await listTree(root, repoId, commit, []);
+  const projectFolders = new Map<string, boolean>();
+  for (const file of included) {
+    if (!dotnetProject.test(file.path)) continue;
+    const directory = file.path.slice(0, file.path.lastIndexOf('/') + 1);
+    const project = await readSource(root, repoId, file).catch((error) => {
+      if (!(error instanceof Problem)) throw error;
+      return null;
+    });
+    const manifest = project?.values.join('\n').replace(/<!--[\s\S]*?-->/g, '') ?? '';
+    const isTestProject = isTestPath(file.path) || /<IsTestProject>\s*true\s*<\/IsTestProject>|<PackageReference\b[^>]*\b(?:Include|Update)\s*=\s*["'](?:Microsoft\.NET\.Test\.Sdk|Microsoft\.Testing\.Platform[.\w]*|xunit(?:[.\w]*)?|NUnit|MSTest(?:[.\w]*)?)["']|<Project\b[^>]*\bSdk\s*=\s*["']MSTest\.Sdk(?:\/[^"']+)?["']/i.test(manifest);
+    projectFolders.set(directory, Boolean(projectFolders.get(directory) || isTestProject));
+  }
+  const isTest = (path: string) => {
+    if (isTestPath(path)) return true;
+    let directory = path.slice(0, path.lastIndexOf('/') + 1);
+    while (true) {
+      const testProject = projectFolders.get(directory);
+      if (testProject !== undefined) return testProject;
+      if (!directory) return false;
+      directory = directory.slice(0, directory.lastIndexOf('/', directory.length - 2) + 1);
+    }
+  };
+  const sources: GitFile[] = [];
+  const isExcluded = sourceExclusionMatcher(rules);
+  const excluded = omitted.map((item) => isTest(item.path) ? { path: item.path, reason: testReason }
+    : isExcluded(item.path) ? { path: item.path, reason: customExclusionReason } : item);
+  for (const file of included) {
+    if (isTest(file.path)) excluded.push({ path: file.path, reason: testReason });
+    else if (isExcluded(file.path)) excluded.push({ path: file.path, reason: customExclusionReason });
+    else sources.push(file);
+  }
+  return { included: sources, omitted: excluded };
+}
+
+export async function repositoryAnalysisScope(root: string, repoId: string, commit: unknown, rules: readonly string[]): Promise<RepositoryAnalysisScope> {
+  const { included, omitted } = await automaticTree(root, repoId, commit, rules);
+  return { included: included.map(({ path, kind, size }) => ({ path, kind, size })), omitted,
+    testFiles: omitted.filter(({ reason }) => reason === testReason).length };
+}
+
+export async function collectRepositorySources(root: string, repoId: string, commit: unknown, rules: readonly string[]) {
+  const { included, omitted } = await automaticTree(root, repoId, commit, rules);
+  const sources: SelectedSource[] = [];
+  const unreadable = omitted.filter(({ path, reason }) => reason === oversizedReason && classify(path));
+  const oversizedFiles = unreadable.length;
+  for (const file of included) {
+    try {
+      const data = await readSource(root, repoId, file);
+      sources.push({ ...data, id: 'S' + (sources.length + 1), start: 1, end: data.values.length, total: data.values.length });
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      unreadable.push({ path: file.path, reason: error.message });
+    }
+  }
+  requireThat(sources.length > 0, 'このコミットには、テストを除いて読み取れる資料がありません。', 422);
+  const testFiles = omitted.filter(({ reason }) => reason === testReason).length;
+  const coverage: AnalysisCoverage = { files: sources.length, testFiles, excludedFiles: omitted.length - testFiles - oversizedFiles, unreadable };
+  return { sources, coverage };
 }
 
 export async function selectSources(root: string, repoId: string, commit: unknown, selections: unknown, rules: readonly string[]): Promise<Preview> {

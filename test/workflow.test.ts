@@ -10,13 +10,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { makeApp } from '../server/index.js';
 import { run, Problem } from '../server/common.js';
 import { validateAnalysis } from '../server/analysis.js';
+import { generateRepositoryAnalysis } from '../server/repository-analysis.js';
 import { Store } from '../server/store.js';
 import { readDiagram } from '../server/diagram.js';
 import { sampleQuestions } from '../server/sample.js';
 import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
 import type {
-  Analysis, AnalysisJob, AnalysisSettings, Branches, CommitEntry, Diagram, Discovery, Preview, Project, QuestSetReference, Repository,
-  SelectedSource, Session, SessionReference, SourceTree,
+  Analysis, AnalysisJob, AnalysisRegistration, AnalysisSettings, Branches, CommitEntry, Diagram, Discovery, Preview, Project, QuestSetReference, Repository,
+  RepositoryAnalysisScope, SelectedSource, Session, SessionReference, SourceTree,
 } from '../shared/contracts.js';
 
 const mermaidDiagram: Diagram = {
@@ -161,6 +162,8 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   t.after(() => target.server.close());
   process.env.SSL_CERT_FILE = target.cert;
   let runs = 0;
+  let automaticRuns = 0;
+  let mapBatches = 0;
   const usedSettings: AnalysisSettings[] = [];
   const dataDir = join(root, 'data');
   const { app, store } = makeApp({ dataDir, generateAnalysis: async (sources, settings) => {
@@ -168,6 +171,53 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
     usedSettings.push(settings);
     if (runs === 1) throw new Problem(429, 'テスト上の利用上限');
     return validateAnalysis(makeResult(sources), sources);
+  }, analyzeRepository: async (sources, settings) => {
+    automaticRuns++;
+    if (automaticRuns === 1) throw new Problem(429, 'テスト上の利用上限');
+    if (settings.effort === 'medium') return { findings: [], questions: [] };
+    const forbidden = ['test/example.js', 'src/cancel.test.js', 'checks/Checks.csproj', 'checks/Helpers.cs', 'docs/empty.md'];
+    assert.ok(sources.every(({ path }) => !forbidden.includes(path)));
+    assert.ok(sources.some(({ path }) => path === 'docs/spec.md'));
+    assert.ok(sources.some(({ path }) => path === 'src/cancel.js'));
+    return generateRepositoryAnalysis(sources, settings, async (_schema, prompt, raw) => {
+      const input = raw as { passages?: { id: string; path: string }[]; findings?: unknown[];
+        observations?: { kind: string; evidenceIds: string[] }[] };
+      if (input.passages) {
+        mapBatches++;
+        assert.ok(Buffer.byteLength(JSON.stringify(raw)) < 66 * 1024);
+        return { observations: input.passages.flatMap(({ id, path }) => path === 'docs/spec.md'
+          ? [{ kind: 'Documented', title: '仕様上の注文キャンセル', detail: '仕様書では発送後もキャンセルできます。', evidenceIds: [id] }]
+          : path === 'src/cancel.js'
+            ? [{ kind: 'Implemented', title: '実装上の注文キャンセル', detail: '実装は発送済みの注文のキャンセルを許可します。', evidenceIds: [id] }]
+            : []) };
+      }
+      if (input.findings) {
+        assert.match(prompt, /外部から観測できるか/);
+        return { findingIds: ['rule'], questions: [
+          { index: 0, scope: 'external', supported: true },
+          { index: 1, scope: 'external', supported: false },
+          { index: 2, scope: 'internal', supported: true },
+        ] };
+      }
+      assert.match(prompt, /外部仕様/);
+      assert.match(prompt, /内部の呼び出し順/);
+      assert.deepEqual(input.observations?.map(({ kind }) => kind).sort(), ['Documented', 'Implemented']);
+      const implementation = input.observations?.find(({ kind }) => kind === 'Implemented');
+      const specification = input.observations?.find(({ kind }) => kind === 'Documented');
+      assert.ok(implementation && specification);
+      return {
+        findings: [{ ...implementation, id: 'rule', evidenceIds: [...implementation.evidenceIds, ...specification.evidenceIds] }],
+        questions: [{ analysisId: 'rule', prompt: '利用者が発送済みの注文を取り消そうとするとどうなりますか？',
+          choices: ['取り消せる', '拒否される', '承認待ちになる', '返金だけが行われる'], correctIndex: 0,
+          explanation: '発送済みの注文は取り消せます。', diagram: null },
+        { analysisId: 'rule', prompt: '注文をキャンセルできる利用者は誰ですか？',
+          choices: ['管理者', '利用者', '出荷担当', '経理担当'], correctIndex: 0,
+          explanation: '管理者がキャンセルできます。', diagram: null },
+        { analysisId: 'rule', prompt: 'キャンセル判定に使う関数名は何ですか？',
+          choices: ['canCancel', 'cancelOrder', 'updateStatus', 'isValid'], correctIndex: 0,
+          explanation: '実装ではcanCancelを使います。', diagram: null }],
+      };
+    });
   } });
   const server = app.listen(0, '127.0.0.1');
   t.after(() => { server.close(); store.db.close(); });
@@ -294,7 +344,14 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   await writeFile(join(work, 'docs/spec.md'), '# 注文\n発送後もキャンセルできます。\n');
   const smallFiles = Array.from({ length: 25 }, (_, index) => ({ path: 'docs/note-' + index + '.md' }));
   await Promise.all(smallFiles.map(({ path }) => writeFile(join(work, path), '補足資料\n'.repeat(200))));
-  await git(['add', 'docs']);
+  await mkdir(join(work, 'checks'));
+  await Promise.all([
+    writeFile(join(work, 'src/cancel.test.js'), 'export {};\n'),
+    writeFile(join(work, 'checks/Checks.csproj'), '<Project><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>'),
+    writeFile(join(work, 'checks/Helpers.cs'), 'class Helpers {}'),
+    writeFile(join(work, 'docs/empty.md'), '\n'),
+  ]);
+  await git(['add', 'docs', 'src', 'checks']);
   await git(['commit', '-m', 'Update specification']);
   const updated = (await git(['rev-parse', 'HEAD'])).toString().trim();
   await git(['push', join(remote, 'public.git'), 'main']);
@@ -303,6 +360,60 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   const bulkPreview = await request<Preview>(path + '/preview', 'POST', { commit: updated, selections: smallFiles });
   assert.equal(bulkPreview.sources.length, smallFiles.length);
   assert.equal(bulkPreview.bytes, Buffer.byteLength('補足資料\n'.repeat(200)) * smallFiles.length);
+  const scope = await request<RepositoryAnalysisScope>(path + '/analysis-scope?commit=' + updated);
+  assert.equal(scope.testFiles, 4);
+  assert.deepEqual(scope.omitted.filter(({ reason }) => reason === 'テストコード').map(({ path }) => path).sort(),
+    ['checks/Checks.csproj', 'checks/Helpers.cs', 'src/cancel.test.js', 'test/example.js']);
+  const autoRequest = { commit: updated, settings };
+  await request(path + '/analyses', 'POST', autoRequest, 400);
+  const autoFailure = await request<AnalysisJob>(path + '/analyses', 'POST', { ...autoRequest, confirmed: true }, 202);
+  assert.equal((await request<Analysis>('/analyses/' + autoFailure.id)).state, 'failed');
+  const automatic = await request<AnalysisJob>('/analyses/' + autoFailure.id + '/retry', 'POST', { confirmed: true }, 202);
+  let autoResult = await request<Analysis>('/analyses/' + automatic.id);
+  for (let attempt = 0; autoResult.state === 'running' && attempt < 30; attempt++) {
+    autoResult = await request<Analysis>('/analyses/' + automatic.id);
+  }
+  assert.equal(autoResult.state, 'succeeded', autoResult.error ?? '');
+  assert.ok(mapBatches > 1);
+  assert.equal(autoResult.result?.coverage?.files, scope.included.length - 1);
+  assert.equal(autoResult.result?.coverage?.unreadable[0].path, 'docs/empty.md');
+  assert.deepEqual(autoResult.result?.questions[0].evidence.map(({ path }) => path), ['src/cancel.js', 'docs/spec.md']);
+  assert.match(autoResult.result?.questions[0].evidence[0].quote ?? '', /canCancel/);
+  assert.equal(autoResult.result?.questions.length, 1);
+  assert.match(autoResult.result?.questions[0].prompt ?? '', /利用者が発送済みの注文を取り消そうとすると/);
+  assert.equal(autoResult.result?.omitted?.questions, 2);
+  const registrationPath = '/analyses/' + automatic.id + '/registration';
+  const registration = await request<AnalysisRegistration>(registrationPath);
+  assert.deepEqual(registration, { id: automatic.id, repoId: id, state: 'succeeded', error: null, setId: autoResult.setId,
+    registeredCount: 1, pendingRegistration: false });
+  assert.ok(registration.setId);
+  assert.deepEqual(await request(registrationPath, 'POST'), registration);
+  const automaticSession = await request<SessionReference>('/sets/' + registration.setId + '/start', 'POST');
+  const automaticRoute = '/sessions/' + automaticSession.id;
+  const automaticQuestion = (await request<Session>(automaticRoute)).question;
+  assert.ok(automaticQuestion);
+  assert.equal(automaticQuestion.prompt, autoResult.result?.questions[0].prompt);
+  const skipRoute = automaticRoute + '/questions/' + automaticQuestion.id;
+  const skipped = await request<Session>(skipRoute + '/skip', 'PUT');
+  assert.equal(skipped.complete, true);
+  assert.equal(skipped.skipped, 1);
+  assert.equal(skipped.selected, null);
+  assert.deepEqual(await request(skipRoute + '/skip', 'PUT'), skipped);
+  await request(skipRoute + '/answer', 'PUT', { selected: 0 }, 409);
+  assert.equal(store.db.prepare('SELECT count(*) AS count FROM responses WHERE sessionId = ?').get(automaticSession.id)?.count, 0);
+  const previousRegistration = await request<AnalysisRegistration>('/analyses/' + defaultJob.id + '/registration');
+  assert.ok(previousRegistration.pendingRegistration);
+  const registeredPrevious = await request<AnalysisRegistration>('/analyses/' + defaultJob.id + '/registration', 'POST');
+  assert.equal(registeredPrevious.registeredCount, 1);
+  assert.ok(registeredPrevious.setId);
+  assert.deepEqual(await request('/analyses/' + defaultJob.id + '/registration', 'POST'), registeredPrevious);
+  const emptyJob = await request<AnalysisJob>(path + '/analyses', 'POST',
+    { ...autoRequest, settings: { ...settings, effort: 'medium' }, confirmed: true }, 202);
+  const emptyRegistration = await request<AnalysisRegistration>('/analyses/' + emptyJob.id + '/registration');
+  assert.equal(emptyRegistration.state, 'succeeded');
+  assert.equal(emptyRegistration.registeredCount, 0);
+  assert.equal(emptyRegistration.setId, null);
+  assert.equal(emptyRegistration.pendingRegistration, false);
   const items = await request<Discovery[]>('/discoveries');
   assert.equal(items.length, 1);
   assert.equal(items[0].priority, null);
@@ -379,7 +490,8 @@ test('optional comments are retained for all feedback types and can be reopened 
     const { question } = store.session(id, defaultProjectId);
     assert.ok(question);
     const questionId = question.id;
-    store.answer(id, questionId, index % 4, defaultProjectId);
+    const correctIndex = sampleQuestions[index].correctIndex;
+    store.answer(id, questionId, index === 1 ? (correctIndex + 1) % 4 : correctIndex, defaultProjectId);
     if (type === 'RecognitionMismatch') {
       assert.throws(() => store.recordFeedback(id, questionId, { type, recognition: '  ' }, defaultProjectId), /認識していた仕様/);
     }
@@ -397,7 +509,20 @@ test('optional comments are retained for all feedback types and can be reopened 
   ]);
   assert.equal(store.sets(defaultProjectId)[0].completedSession, id);
   assert.equal(store.db.prepare('SELECT count(*) AS count FROM feedback').get()?.count, 5);
-  assert.equal(store.discoveries(defaultProjectId).length, 2);
+  const discoveries = store.discoveries(defaultProjectId);
+  assert.equal(discoveries.length, 3);
+  const incorrect = discoveries.find(({ type }) => type === 'IncorrectAnswer');
+  assert.ok(incorrect);
+  assert.equal(incorrect.question.id, sampleQuestions[1].id);
+  store.db.prepare('DELETE FROM discoveries WHERE id = ?').run(incorrect.id);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const reopened = makeApp({ dataDir });
+    try {
+      const recovered = reopened.store.discoveries(defaultProjectId);
+      assert.equal(recovered.length, 3);
+      assert.equal(recovered.find(({ type }) => type === 'IncorrectAnswer')?.question.id, incorrect.question.id);
+    } finally { reopened.store.db.close(); }
+  }
 });
 
 test('diagram sources are optional and reject external assets and directives', () => {
