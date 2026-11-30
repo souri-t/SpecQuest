@@ -36,7 +36,7 @@ export function Repositories({ projectId, repoId, analysisId, go }: {
   };
 
   return <>
-    <Heading label="Git repositories" title="リポジトリ" description="コミットの仕様書と実装を解析し、根拠付きのクイズを作ります。">
+    <Heading title="リポジトリ" purpose="仕様書と実装を解析してクイズを作る">
       <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setDialog('register')}>リポジトリを登録</Button>
     </Heading>
     <ErrorNotice message={error} />

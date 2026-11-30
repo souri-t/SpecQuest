@@ -44,7 +44,7 @@ export function SourceExclusionsDialog({ projectId, onClose, onSave }: {
         <div className="form-stack dialog-fields">
           <p>このプロジェクトの全リポジトリで、資料の選択・プレビュー・解析に適用されます。</p>
           {text === null && !error && <CircularProgress size={24} aria-label="設定を読み込み中" />}
-          {text !== null && <TextField multiline minRows={5} maxRows={12} label="除外ルール" value={text}
+          {text !== null && <TextField multiline minRows={8} maxRows={14} label="除外ルール" value={text}
             disabled={busy} onChange={(event) => setText(event.target.value)} autoFocus
             helperText="1行に1件入力します。ルートのテストフォルダは test/ と指定します。ファイル名と *.拡張子 は全フォルダに適用されます。" />}
         </div>

@@ -207,7 +207,7 @@ export function DiscoveryIssueDialog({ item, onClose, onSettings }: { item: Disc
           {mode === 'create' && <TextField label="タイトル" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })}
             disabled={Boolean(busy)} slotProps={{ htmlInput: { maxLength: 200 } }} />}
           <TextField label="投稿本文（Markdown）" value={draft.body} onChange={(event) => setDraft({ ...draft, body: event.target.value })}
-            multiline minRows={7} maxRows={14} disabled={Boolean(busy)} slotProps={{ htmlInput: { maxLength: 12000 } }} />
+            multiline minRows={10} maxRows={16} disabled={Boolean(busy)} slotProps={{ htmlInput: { maxLength: 12000 } }} />
           <div className="button-row">
             <Button type="button" variant="outlined" onClick={generate} disabled={Boolean(busy)}>
               {busy === 'draft' ? '下書きを生成中…' : '発見事項と根拠をCodexに送って下書き'}

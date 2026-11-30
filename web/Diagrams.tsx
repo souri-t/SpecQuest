@@ -96,7 +96,7 @@ export function DiagramEditor({ diagram, onClose, onSave }: DiagramEditorProps) 
           setDescription(event.target.value); resetPreview();
         }} slotProps={{ htmlInput: { maxLength: diagramDescriptionLimit } }}
         helperText="図が伝える状況を書きます。回答を示す記述は省いてください。" />
-        <TextField label="UML・図の記述" multiline minRows={5} maxRows={12} value={source}
+        <TextField label="UML・図の記述" multiline minRows={8} maxRows={14} value={source}
           onChange={(event) => { setSource(event.target.value); resetPreview(); }}
           slotProps={{ htmlInput: { maxLength: diagramSourceLimit, className: 'diagram-source' } }}
           placeholder={language === 'mermaid' ? 'flowchart LR\n  A[開始] --> B[処理]' : '@startuml\n利用者 -> システム: 操作\n@enduml'} />

@@ -17,7 +17,7 @@ export function Projects({ projects, activeId, onOpen, onSave }: ProjectsProps) 
   const [exclusionsProject, setExclusionsProject] = useState<Project | null>(null);
 
   return <>
-    <Heading label="管理" title="プロジェクト管理" description="開発対象ごとにプロジェクトを作成し、関連するGitリポジトリを登録します。">
+    <Heading title="プロジェクト管理" purpose="プロジェクトごとにリポジトリと解析ルールを管理する">
       <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setEditing('new')}>プロジェクトを作成</Button>
     </Heading>
     <section className="project-grid" aria-label="プロジェクト一覧">

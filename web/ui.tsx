@@ -63,12 +63,9 @@ export function errorMessage(problem: unknown) {
   return problem instanceof Error ? problem.message : '処理を完了できませんでした。';
 }
 
-export function Heading({ label, title, description, children }: {
-  label?: string; title: string; description?: string; children?: ReactNode;
-}) {
+export function Heading({ title, purpose, children }: { title: string; purpose: string; children?: ReactNode }) {
   return <header className="page-heading">
-    <div>{label && <div className="section-label">{label}</div>}<h1>{title}</h1>
-      {description && <p>{description}</p>}</div>
+    <div><p className="page-purpose">{purpose}</p><h1>{title}</h1></div>
     {children}
   </header>;
 }

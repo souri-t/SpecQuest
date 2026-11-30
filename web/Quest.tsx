@@ -41,14 +41,14 @@ export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; 
 
   if (sid) {
     return session ? <ActiveQuest session={session} setSession={setSession} go={go} /> : <>
-      <Heading label="Quest" title="仕様を確かめる" /><ErrorNotice message={error} />
+      <Heading title="Quest" purpose="クイズに答えて仕様の理解を確かめる" /><ErrorNotice message={error} />
       {!error && <CircularProgress size={25} aria-label="読み込み中" />}
       {error && <Button onClick={() => go('/quest')}>Quest一覧に戻る</Button>}
     </>;
   }
 
   return <>
-    <Heading label="Quest" title="仕様を確かめる" description="Questを選び、資料に沿ってシステムの挙動を確認します。">
+    <Heading title="Quest" purpose="クイズに答えて仕様の理解を確かめる">
       <Button variant="outlined" onClick={() => go('/repositories')} startIcon={<Icon name="git" />}>Gitから出題を作る</Button>
     </Heading>
     <ErrorNotice message={error} />
@@ -64,7 +64,7 @@ export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; 
         <div className="set-title"><h2>{set.title}</h2><p>{set.origin.name} <span aria-hidden="true">·</span> {set.count}問
           {set.origin.commit && <> <span aria-hidden="true">·</span> <code>{set.origin.commit.slice(0, 8)}</code></>}</p></div>
         <div className="button-row set-actions">
-          {set.completedSession && <Button onClick={() => go('/quest?session=' + set.completedSession)}>前回の振り返り</Button>}
+          {set.completedSession && <Button onClick={() => go('/discoveries')}>前回の振り返り</Button>}
           <Button variant={set.activeSession ? 'contained' : 'outlined'} disabled={busy} onClick={() => begin(set.id)}>
             {set.activeSession ? '途中から再開' : 'Questを始める'}
           </Button>
@@ -114,7 +114,7 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
   }
 
   return <>
-    <Heading label="Quest" title="仕様を確かめる" description="回答のあとに、自分の認識と資料の内容を照らし合わせます。">
+    <Heading title="Quest" purpose="クイズに答えて仕様の理解を確かめる">
       <Button variant="outlined" size="small" startIcon={<Icon name="layers" size={17} />} onClick={() => go('/quest')}>Quest一覧</Button>
     </Heading>
     {discoverySaved && <Alert severity="success" className="discovery-saved"
@@ -190,8 +190,8 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             </fieldset>
             <div className="form-stack feedback-fields">
               {needsDetail && <TextField label="自分が認識していた仕様" value={recognition} onChange={(event) => setRecognition(event.target.value)}
-                required={type === 'RecognitionMismatch'} multiline minRows={2} slotProps={{ htmlInput: { maxLength: 2500 } }} />}
-              <TextField label="コメント（任意）" value={comment} onChange={(event) => setComment(event.target.value)} multiline minRows={2}
+                required={type === 'RecognitionMismatch'} multiline minRows={4} slotProps={{ htmlInput: { maxLength: 2500 } }} />}
+              <TextField label="コメント（任意）" value={comment} onChange={(event) => setComment(event.target.value)} multiline minRows={4}
                 slotProps={{ htmlInput: { maxLength: 2500 } }} />
               {needsDetail && <TextField label="根拠・関連資料（任意）" value={evidence} onChange={(event) => setEvidence(event.target.value)}
                 slotProps={{ htmlInput: { maxLength: 2500 } }} />}

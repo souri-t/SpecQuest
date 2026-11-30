@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, TextField } from '@mui/material';
+import { Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, TextField, useMediaQuery } from '@mui/material';
 import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
 import { discoveryPriorities } from '../shared/contracts';
 import type { Discovery, DiscoveryFeedbackType, DiscoveryPriority, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
@@ -32,7 +32,7 @@ export function Discoveries({ go }: { go: Navigate }) {
   }
 
   return <>
-    <Heading label="Discovery Log" title="発見事項台帳" description="Questの不正解、認識差異、違和感を確認し、対応を記録します。" />
+    <Heading title="Discovery Log" purpose="回答で見つかった認識のずれを記録し、対応を追う" />
     <ErrorNotice message={error} />
     {!items && !error && <CircularProgress size={25} aria-label="読み込み中" />}
     {items && <>
@@ -100,6 +100,7 @@ function DiscoveryDialog({ item, onClose, onSave, onSettings }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [issue, setIssue] = useState(false);
+  const fullScreen = useMediaQuery('(max-width:600px)');
   const question = item.question;
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -114,39 +115,42 @@ function DiscoveryDialog({ item, onClose, onSave, onSettings }: {
     finally { setBusy(false); }
   }
 
-  return <><Dialog open onClose={() => !busy && onClose()} fullWidth maxWidth="sm" aria-labelledby="discovery-title">
-    <form onSubmit={save}>
+  return <><Dialog open onClose={() => !busy && onClose()} fullWidth fullScreen={fullScreen} maxWidth="lg"
+    slotProps={{ paper: { className: 'discovery-detail-paper' } }} aria-labelledby="discovery-title">
+    <form className="discovery-detail-form" onSubmit={save}>
       <DialogTitle id="discovery-title">発見事項の詳細</DialogTitle>
-      <DialogContent>
-        <div className="dialog-fields">
-          <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
-          <h3>{question.prompt}</h3>
-          {question.diagram && <DiagramFigure diagram={question.diagram} />}
-          <div className="answer-summary"><span>自分の回答</span><strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
-          <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>
-          <Evidence evidence={question.evidence} commit={item.origin.commit} />
-          <dl className="discovery-fields">
-            <dt>認識していた仕様</dt><dd>{item.recognition || '入力なし'}</dd>
-            <dt>コメント</dt><dd>{item.detail || '入力なし'}</dd>
-            <dt>根拠・関連資料</dt><dd>{item.userEvidence || '入力なし'}</dd>
-          </dl>
-        </div>
-        <div className="form-stack">
-          <div className="button-row"><Button variant="outlined" type="button" disabled={busy}
-            onClick={() => setIssue(true)}>Issueに書き込む</Button></div>
-          <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus)}>
-            {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
-          </TextField>
-          <TextField select label="優先度" value={priority} onChange={(event) => setPriority(event.target.value as PrioritySelection)}>
-            <MenuItem value="unset">{priorityLabels.unset}</MenuItem>
-            {discoveryPriorities.map((value) => <MenuItem key={value} value={value}>{priorityLabels[value]}</MenuItem>)}
-          </TextField>
-          <TextField select label="原因" value={cause} onChange={(event) => setCause(event.target.value as ResolutionCause | '')} required={status === 'Resolved'}>
-            <MenuItem value="">未確定</MenuItem>
-            {Object.entries(causeLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
-          </TextField>
-          <TextField label="対応メモ" value={note} onChange={(event) => setNote(event.target.value)} required={status === 'Resolved'}
-            multiline minRows={2} slotProps={{ htmlInput: { maxLength: 2500 } }} />
+      <DialogContent dividers>
+        <div className="discovery-detail-grid">
+          <div className="dialog-fields">
+            <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
+            <h3>{question.prompt}</h3>
+            {question.diagram && <DiagramFigure diagram={question.diagram} />}
+            <div className="answer-summary"><span>自分の回答</span><strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
+            <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>
+            <Evidence evidence={question.evidence} commit={item.origin.commit} />
+            <dl className="discovery-fields">
+              <dt>認識していた仕様</dt><dd>{item.recognition || '入力なし'}</dd>
+              <dt>コメント</dt><dd>{item.detail || '入力なし'}</dd>
+              <dt>根拠・関連資料</dt><dd>{item.userEvidence || '入力なし'}</dd>
+            </dl>
+          </div>
+          <div className="form-stack">
+            <div className="button-row"><Button variant="outlined" type="button" disabled={busy}
+              onClick={() => setIssue(true)}>Issueに書き込む</Button></div>
+            <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus)}>
+              {Object.entries(statusLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
+            </TextField>
+            <TextField select label="優先度" value={priority} onChange={(event) => setPriority(event.target.value as PrioritySelection)}>
+              <MenuItem value="unset">{priorityLabels.unset}</MenuItem>
+              {discoveryPriorities.map((value) => <MenuItem key={value} value={value}>{priorityLabels[value]}</MenuItem>)}
+            </TextField>
+            <TextField select label="原因" value={cause} onChange={(event) => setCause(event.target.value as ResolutionCause | '')} required={status === 'Resolved'}>
+              <MenuItem value="">未確定</MenuItem>
+              {Object.entries(causeLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
+            </TextField>
+            <TextField label="対応メモ" value={note} onChange={(event) => setNote(event.target.value)} required={status === 'Resolved'}
+              multiline minRows={7} slotProps={{ htmlInput: { maxLength: 2500 } }} />
+          </div>
         </div>
         <ErrorNotice message={error} />
       </DialogContent>
