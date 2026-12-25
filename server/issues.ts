@@ -169,11 +169,28 @@ export class Issues {
     return settings(connection);
   }
 
-  private context(item: Discovery, projectId: string) {
-    const repository = item.origin.kind === 'git' ? this.store.repository(item.origin.repoId, projectId) : null;
+  private context(item: Discovery, projectId: string, target?: unknown) {
+    const cited = new Set(item.question.evidence.map(e => e.input?.id));
+    const targets = item.origin.kind === 'project' ? this.store.repositories(projectId)
+      .sort((a,b) => Number(cited.has(b.id)) - Number(cited.has(a.id))) : undefined;
+    const preferred = String(this.store.db.prepare('SELECT repo FROM issue_defaults WHERE project=?').get(projectId)?.repo ?? '');
+    let repository = item.origin.kind === 'git' && !this.store.archived(projectId,item.origin.repoId)
+      ? this.store.repository(item.origin.repoId, projectId) : null;
+    if (targets) {
+      if (target !== undefined) {
+        repository = targets.find(r=>r.id === target) ?? null;
+        requireThat(repository,'プロジェクトの投稿先を確認してください。',404);
+      } else {
+        const previous = this.last(item.id,false) ?? this.last(item.id,true);
+        repository = targets.find(r=>{
+          const connection = this.store.issueConnection(r.id);
+          return previous && connection && previous.connectionId === destinationId(connection);
+        }) ?? targets.find(r=>r.id === preferred) ?? targets.find(r=>cited.has(r.id)) ?? null;
+      }
+    }
     const configuration = repository ? this.repositorySettings(repository) : settings(null);
     const connectionId = configuration.connection ? destinationId(configuration.connection) : null;
-    return { repository, settings: configuration, connectionId };
+    return { repository, settings: configuration, connectionId, targets, preferred };
   }
 
   private last(id: string, published: boolean) {
@@ -182,9 +199,14 @@ export class Issues {
       ' ORDER BY rowid DESC LIMIT 1').get(id) as Publication | undefined;
   }
 
-  status(item: Discovery, projectId: string): DiscoveryIssues {
-    const context = this.context(item, projectId);
-    const last = this.last(item.id, true);
+  private published(id: string, destination: string | null) {
+    return this.store.db.prepare('SELECT * FROM issue_publications WHERE discoveryId=? AND connectionId=? AND url IS NOT NULL ORDER BY rowid DESC LIMIT 1')
+      .get(id,destination) as Publication | undefined;
+  }
+
+  status(item: Discovery, projectId: string, target?: unknown): DiscoveryIssues {
+    const context = this.context(item, projectId, target);
+    const last = this.published(item.id,context.connectionId) ?? this.last(item.id, true);
     return { ...context, link: last?.url && last.number ? { url: last.url, number: last.number } : null,
       linkedToCurrentConnection: Boolean(last && last.connectionId === context.connectionId),
       pending: Boolean(this.last(item.id, false)) };
@@ -204,7 +226,8 @@ export class Issues {
     const title = issueNumber === null ? cleaned(input.title, 200) : '';
     const body = cleaned(input.body, 12000);
     requireThat(body && (issueNumber !== null || (title && !/[\r\n]/.test(title))), 'Issueのタイトルと本文を確認してください。');
-    const context = this.context(item, projectId);
+    if (item.origin.kind === 'project') requireThat(typeof input.target === 'string', '投稿先を選択してください。');
+    const context = this.context(item, projectId,input.target);
     const { repository, settings: { connection }, connectionId } = context;
     requireThat(repository && connection && connectionId, 'リポジトリのIssue接続を設定してください。', 409);
     requireThat(input.connectionId === connectionId, 'Issueの接続先が変更されました。画面を開き直してください。', 409);
@@ -213,11 +236,11 @@ export class Issues {
     if (prior) {
       requireThat(prior.discoveryId === item.id && prior.connectionId === connectionId && prior.payloadHash === payloadHash,
         '投稿リクエストが一致しません。', 409);
-      if (prior.url) return this.status(item, projectId);
+      if (prior.url) return this.status(item, projectId,input.target);
       throw new Problem(409, 'この投稿は処理済みか確認待ちです。画面で投稿結果を確認してください。');
     }
     requireThat(!this.last(item.id, false), '前回の投稿結果を確認してください。', 409);
-    requireThat(issueNumber !== null || this.last(item.id, true)?.connectionId !== connectionId,
+    requireThat(issueNumber !== null || !this.published(item.id,connectionId),
       'この発見事項は連携済みです。既存Issueへの追記を選択してください。', 409);
     const api = new IssueApi(repository, connection, this.request);
     this.store.db.prepare(`INSERT INTO issue_publications (id, discoveryId, connectionId, payloadHash, targetNumber)
@@ -226,7 +249,7 @@ export class Issues {
     try {
       const link = await api.publish(issueNumber, title, body + '\n\n' + marker(requestId));
       this.complete(requestId, link);
-      return this.status(item, projectId);
+      return this.status(item, projectId,input.target);
     } catch (error) {
       if (error instanceof RemoteIssueError && error.definitive) {
         this.store.db.prepare('DELETE FROM issue_publications WHERE id = ?').run(requestId);
@@ -238,10 +261,11 @@ export class Issues {
   }
 
   async reconcile(item: Discovery, projectId: string, raw: unknown) {
+    const target = fields(raw).target;
     const post = this.last(item.id, false);
-    if (!post) return this.status(item, projectId);
+    if (!post) return this.status(item, projectId,target);
     requireThat(!this.active.has(item.id), 'Issueの投稿処理中です。少し待ってから確認してください。', 409);
-    const { repository, settings: { connection }, connectionId } = this.context(item, projectId);
+    const { repository, settings: { connection }, connectionId } = this.context(item, projectId,target);
     if (!repository || !connection || connectionId !== post.connectionId) throw missing('投稿時のIssue接続を設定し直してください。');
     const api = new IssueApi(repository, connection, this.request);
     this.active.add(item.id);
@@ -249,7 +273,7 @@ export class Issues {
       const link = await api.findPost(post);
       if (link) this.complete(post.id, link);
       else if (fields(raw).discard === true) this.store.db.prepare('UPDATE issue_publications SET abandoned = 1 WHERE id = ?').run(post.id);
-      return this.status(item, projectId);
+      return this.status(item, projectId,target);
     } finally {
       this.active.delete(item.id);
     }

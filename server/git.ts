@@ -19,7 +19,7 @@ const formats: [SourceKind, RegExp][] = [
   ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf|csproj|fsproj|vbproj)$/i],
 ];
 type GitCredentials = { username: string; token: string };
-type GitFile = SourceFile & { blob: string };
+type GitFile = SourceFile & { blob: string; previous?: GitFile };
 type GitTree = Omit<SourceTree, 'included'> & { included: GitFile[] };
 type ExtractedSource = Pick<SelectedSource, 'path' | 'kind' | 'unit' | 'values' | 'digest'>;
 
@@ -176,6 +176,10 @@ export async function listTree(root: string, repoId: string, requestedCommit: un
 async function readSource(root: string, repoId: string, file: GitFile): Promise<ExtractedSource> {
   const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit })
     .catch(() => { throw new Problem(422, 'Gitから本文を読み取れませんでした。'); });
+  return extractSource(file, buffer);
+}
+
+export async function extractSource(file: Pick<SourceFile, 'path' | 'kind'>, buffer: Buffer): Promise<ExtractedSource> {
   const env = { PATH: process.env.PATH, LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TMPDIR: process.env.TMPDIR };
   try {
     const digest = createHash('sha256').update(buffer).digest('hex');
@@ -185,8 +189,8 @@ async function readSource(root: string, repoId: string, file: GitFile): Promise<
       requireThat(pages.some((page) => page.trim()), 'PDFからテキストを抽出できません。画像のみのPDFは対象外です。', 422);
       return { path: file.path, kind: file.kind, unit: 'page', values: pages, digest };
     }
-    const text = /\.docx$/i.test(file.path)
-      ? await run(process.execPath, ['--max-old-space-size=96', docxReader], {
+    const text = /\.(docx|xlsx)$/i.test(file.path)
+      ? await run(process.execPath, ['--max-old-space-size=96', docxReader, /\.xlsx$/i.test(file.path) ? 'xlsx' : 'docx'], {
         env, input: buffer, maxBytes: fileLimit, timeout: 12000,
       })
       : buffer;
@@ -196,7 +200,7 @@ async function readSource(root: string, repoId: string, file: GitFile): Promise<
     return { path: file.path, kind: file.kind, unit: 'line', values: content.split('\n'), digest };
   } catch (error) {
     if (error instanceof Problem) throw error;
-    throw new Problem(422, 'テキストを抽出できません。この形式ではUTF-8テキスト、テキスト付きPDF、Word（.docx）を読み取れます。');
+    throw new Problem(422, 'テキストを抽出できません。この形式ではUTF-8テキスト、テキスト付きPDF、Word（.docx）、Excel（.xlsx）を読み取れます。');
   }
 }
 
@@ -252,21 +256,51 @@ async function automaticTree(root: string, repoId: string, commit: unknown, rule
   return { included: sources, omitted: excluded };
 }
 
-export async function repositoryAnalysisScope(root: string, repoId: string, commit: unknown, rules: readonly string[]): Promise<RepositoryAnalysisScope> {
-  const { included, omitted } = await automaticTree(root, repoId, commit, rules);
-  return { included: included.map(({ path, kind, size }) => ({ path, kind, size })), omitted,
+async function comparisonTree(root: string, repoId: string, commit: unknown, rules: readonly string[], base?: unknown) {
+  const target = await automaticTree(root, repoId, commit, rules);
+  if (base === undefined) return target;
+  requireThat(base !== commit, '比較元と比較先に異なるコミットを選んでください。');
+  const before = await automaticTree(root, repoId, base, rules);
+  const previous = new Map(before.included.map(file => [file.path, file]));
+  // A path excluded on either side must not appear as an addition or deletion.
+  const excluded = new Set([...before.omitted, ...target.omitted].map(file => file.path));
+  const included: GitFile[] = [];
+  for (const file of target.included) {
+    if (excluded.has(file.path)) continue;
+    const old = previous.get(file.path);
+    previous.delete(file.path);
+    if (!old) included.push({ ...file, change: 'added' });
+    else if (old.blob !== file.blob) included.push({ ...file, change: 'modified', previous: old });
+    else included.push(file);
+  }
+  for (const file of previous.values()) {
+    if (!excluded.has(file.path)) included.push({ ...file, change: 'deleted' });
+  }
+  const omitted = [...new Map([...before.omitted, ...target.omitted].map(file => [file.path, file])).values()];
+  return { included, omitted };
+}
+
+export async function repositoryAnalysisScope(root: string, repoId: string, commit: unknown, rules: readonly string[], base?: unknown): Promise<RepositoryAnalysisScope> {
+  const { included, omitted } = await comparisonTree(root, repoId, commit, rules, base);
+  return { included: included.map(({ path, kind, size, change }) => ({ path, kind, size, change })), omitted,
     testFiles: omitted.filter(({ reason }) => reason === testReason).length };
 }
 
-export async function collectRepositorySources(root: string, repoId: string, commit: unknown, rules: readonly string[]) {
-  const { included, omitted } = await automaticTree(root, repoId, commit, rules);
+export async function collectRepositorySources(root: string, repoId: string, commit: string, rules: readonly string[], baseCommit?: string) {
+  const { included, omitted } = await comparisonTree(root, repoId, commit, rules, baseCommit);
   const sources: SelectedSource[] = [];
   const unreadable = omitted.filter(({ path, reason }) => reason === oversizedReason && classify(path));
   const oversizedFiles = unreadable.length;
   for (const file of included) {
     try {
-      const data = await readSource(root, repoId, file);
-      sources.push({ ...data, id: 'S' + (sources.length + 1), start: 1, end: data.values.length, total: data.values.length });
+      const versions = file.previous ? [file.previous, file] : [file];
+      const data = await Promise.all(versions.map(version => readSource(root, repoId, version)));
+      for (const [index, source] of data.entries()) {
+        const before = file.change === 'deleted' || versions[index] === file.previous;
+        const revision: SelectedSource['revision'] = baseCommit ? { commit: before ? baseCommit : commit,
+          side: before ? 'before' : file.change ? 'after' : 'context', change: file.change } : undefined;
+        sources.push({ ...source, revision, id: 'S' + (sources.length + 1), start: 1, end: source.values.length, total: source.values.length });
+      }
     } catch (error) {
       if (!(error instanceof Problem)) throw error;
       unreadable.push({ path: file.path, reason: error.message });
@@ -274,7 +308,8 @@ export async function collectRepositorySources(root: string, repoId: string, com
   }
   requireThat(sources.length > 0, 'このコミットには、テストを除いて読み取れる資料がありません。', 422);
   const testFiles = omitted.filter(({ reason }) => reason === testReason).length;
-  const coverage: AnalysisCoverage = { files: sources.length, testFiles, excludedFiles: omitted.length - testFiles - oversizedFiles, unreadable };
+  requireThat(!baseCommit || sources.some(source => source.revision?.change), '読み取れる対象ファイルに差分がありません。', 422);
+  const coverage: AnalysisCoverage = { baseCommit, files: sources.length, testFiles, excludedFiles: omitted.length - testFiles - oversizedFiles, unreadable };
   return { sources, coverage };
 }
 

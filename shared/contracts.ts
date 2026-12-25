@@ -1,6 +1,6 @@
 export const feedbackTypes = ['Recognized', 'NewAwareness', 'RecognitionMismatch', 'Discomfort'] as const;
 export type FeedbackType = typeof feedbackTypes[number];
-export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' | 'Discomfort'> | 'IncorrectAnswer';
+export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' | 'Discomfort'> | 'IncorrectAnswer' | 'Discrepancy' | 'Undetermined';
 
 export const statuses = ['Pending', 'Investigating', 'Resolved'] as const;
 export type DiscoveryStatus = typeof statuses[number];
@@ -31,7 +31,23 @@ export const defaultAnalysisSettings: AnalysisSettings = { model: 'gpt-6-luna', 
 export type SourceKind = 'document' | 'code' | 'config';
 export type SourceUnit = 'line' | 'page';
 
+export type Change = 'added' | 'modified' | 'deleted';
+export interface Revision {
+  commit: string;
+  side: 'before' | 'after' | 'context';
+  change?: Change;
+}
+export interface ProjectSource {
+  id: string;
+  kind: 'file' | 'git';
+  name: string;
+  version: string;
+  branch?: string;
+  pin?: string;
+}
 export interface EvidenceRef {
+  input?: ProjectSource;
+  revision?: Revision;
   sourceId?: string;
   path: string;
   kind: SourceKind;
@@ -90,6 +106,8 @@ export interface SourceSelection {
 }
 
 export interface SelectedSource {
+  input?: ProjectSource;
+  revision?: Revision;
   id: string;
   path: string;
   kind: SourceKind;
@@ -107,6 +125,7 @@ export interface Preview {
 }
 
 export interface SourceFile {
+  change?: Change;
   path: string;
   kind: SourceKind;
   size: number;
@@ -120,6 +139,11 @@ export interface RepositoryAnalysisScope extends SourceTree {
   testFiles: number;
 }
 export interface AnalysisCoverage {
+  inputs?: ProjectSource[];
+  options?: QuestOptions;
+  cache?: { reused: number; analyzed: number };
+  title?: string;
+  baseCommit?: string;
   files: number;
   testFiles: number;
   excludedFiles: number;
@@ -132,6 +156,7 @@ export interface Project {
   name: string;
   createdAt: string;
   repositoryCount: number;
+  fileCount: number;
 }
 
 export interface Repository {
@@ -155,6 +180,8 @@ export interface IssueSettings {
 export interface IssueDraft { title: string; body: string }
 export interface IssueLink { number: number; url: string }
 export interface DiscoveryIssues {
+  targets?: Repository[];
+  preferred?: string;
   repository: Repository | null;
   settings: IssueSettings;
   connectionId: string | null;
@@ -174,6 +201,8 @@ export interface AnalysisResult {
 }
 export type AnalysisState = 'running' | 'succeeded' | 'failed';
 export interface AnalysisSummary {
+  checkCount?: number;
+  baseCommit?: string | null;
   id: string;
   commit: string;
   state: AnalysisState;
@@ -181,8 +210,8 @@ export interface AnalysisSummary {
   setId: string | null;
 }
 export interface Analysis extends AnalysisSummary {
-  repoId: string;
-  url: string;
+  repoId: string | null;
+  url: string | null;
   result: AnalysisResult | null;
   error: string | null;
 }
@@ -192,8 +221,8 @@ export interface AnalysisRegistration extends Pick<Analysis, 'id' | 'repoId' | '
 }
 export interface AnalysisJob { id: string; state: AnalysisState }
 
-export type QuestOrigin = { kind: 'sample'; name: string; commit: null } |
-  { kind: 'git'; name: string; commit: string; url: string; repoId: string };
+export type QuestOrigin = { kind: 'project'; name: string; inputs: ProjectSource[]; commit: null } | { kind: 'sample'; name: string; commit: null } |
+  { kind: 'git'; baseCommit?: string; name: string; commit: string; url: string; repoId: string };
 
 export interface QuestSet {
   id: string;
@@ -232,7 +261,11 @@ export interface QuestSetReference { setId: string }
 
 export interface Discovery {
   id: string;
-  sessionId: string;
+  sessionId: string | null;
+  setId?: string | null;
+  issueKey?: string | null;
+  issueNumber?: number | null;
+  checkId?: string | null;
   questionId: string;
   type: DiscoveryFeedbackType;
   status: DiscoveryStatus;
@@ -244,10 +277,32 @@ export interface Discovery {
   recognition: string;
   detail: string;
   userEvidence: string;
-  selected: number;
+  selected: number | null;
   title: string;
   origin: QuestOrigin;
   question: Question;
 }
 
 export type Navigate = (path: string, replace?: boolean) => void;
+
+export interface SourceChoice { id: string; branch?: string; pin?: string }
+export interface SourceSet { id: string; name: string; choices: SourceChoice[] }
+export interface FileVersion { version: string; name: string; saved: string }
+export const levels = ['入門', '標準', '上級', '混合'] as const;
+export const angles = ['正常系','異常系','境界値','権限','状態遷移','データ整合性','API仕様','同時操作'] as const;
+export interface QuestOptions {
+  count: number;
+  level: typeof levels[number];
+  angles: string[];
+  note: string;
+  refresh: boolean;
+}
+export const defaultOptions: QuestOptions = { count: 5, level: '標準', angles: [], note: '', refresh: false };
+
+export interface CachePreview {
+  reused: number;
+  analyzed: number;
+  files: number;
+  missing: number;
+  unreadable: number;
+}

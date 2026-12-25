@@ -6,14 +6,14 @@ import { readDiagram } from './diagram.js';
 import { feedbackTypes, statuses, discoveryPriorities, causes, defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
 import type {
   Analysis, AnalysisCoverage, AnalysisJob, AnalysisRegistration, AnalysisResult, AnalysisSettings, AnalysisState, AnalysisSummary, Discovery, FeedbackType,
-  Diagram, IssueConnection, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
+  Diagram, ProjectSource, Finding, IssueConnection, Project, Question, QuestOrigin, QuestSet, Reflection, Repository, SelectedSource, Session, SessionReference,
 } from '../shared/contracts.js';
 
 const now = () => new Date().toISOString();
 const parse = <T>(data: string): T => JSON.parse(data) as T;
 
 interface AnalysisInput {
-  repoId: string;
+  repoId: string | null;
   commitSha: string;
   sources: string;
   settings: string | null;
@@ -23,16 +23,32 @@ interface AnalysisInput {
 type AnalysisRow = Omit<Analysis, 'commit' | 'result'> & { commitSha: string; result: string | null };
 type SetRow = Omit<QuestSet, 'origin' | 'count'> & { origin: string; questions: string };
 type SessionRow = { setId: string; title: string; position: number; complete: number; origin: string; questions: string };
-type DiscoveryRow = Omit<Discovery, 'origin' | 'question'> & { origin: string; questions: string };
+type DiscoveryRow = Omit<Discovery, 'origin' | 'question'> & { origin: string; questions: string; finding: string | null };
+const discoveryPriorityColumn = "priority TEXT CHECK (priority IN ('High', 'Medium', 'Low'))";
+const discoveryTable = `(
+  id TEXT PRIMARY KEY, sessionId TEXT, questionId TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'Pending', cause TEXT, resolutionNote TEXT NOT NULL DEFAULT '',
+  createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, ${discoveryPriorityColumn},
+  checkId TEXT REFERENCES analyses(id), finding TEXT,
+  CHECK ((sessionId IS NOT NULL AND checkId IS NULL AND finding IS NULL) OR
+         (sessionId IS NULL AND checkId IS NOT NULL AND finding IS NOT NULL)),
+  UNIQUE (sessionId, questionId), UNIQUE (checkId, questionId),
+  FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId)
+)`;
 type FeedbackRow = { type: FeedbackType; recognition: string; detail: string; evidence: string };
 const repositoryColumns = `(
   id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id),
   url TEXT NOT NULL, defaultBranch TEXT NOT NULL, updatedAt TEXT NOT NULL,
   UNIQUE (projectId, url)
 )`;
+const analysisColumns = `(
+  id TEXT PRIMARY KEY, repoId TEXT REFERENCES repositories(id), commitSha TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, state TEXT NOT NULL, sources TEXT NOT NULL, result TEXT, error TEXT,
+  createdAt TEXT NOT NULL, settings TEXT, coverage TEXT, projectId TEXT NOT NULL REFERENCES projects(id)
+)`;
 const projectSelect = `SELECT projects.*, (SELECT count(*) FROM repositories
-  WHERE repositories.projectId = projects.id) AS repositoryCount FROM projects`;
-const discoveryPriorityColumn = "priority TEXT CHECK (priority IN ('High', 'Medium', 'Low'))";
+  WHERE repositories.projectId = projects.id AND id NOT IN (SELECT source FROM source_trash WHERE project = projects.id)) AS repositoryCount, (SELECT count(*) FROM uploads WHERE uploads.projectId = projects.id AND id NOT IN (SELECT source FROM source_trash WHERE project = projects.id)) AS fileCount FROM projects`;
+
 const defaultSourceExclusions = ['.gitignore', 'package-lock.json', '*.log', 'docs/internal.md', 'src/generated/'];
 
 export class Store {
@@ -51,12 +67,27 @@ export class Store {
     this.db.prepare('INSERT OR IGNORE INTO projects VALUES (?, ?, ?)').run(defaultProjectId, '既定プロジェクト', now());
     this.migrateProjects();
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS repositories ${repositoryColumns};
-      CREATE TABLE IF NOT EXISTS analyses (
-        id TEXT PRIMARY KEY, repoId TEXT NOT NULL REFERENCES repositories(id), commitSha TEXT NOT NULL,
-        fingerprint TEXT NOT NULL, state TEXT NOT NULL, sources TEXT NOT NULL, result TEXT, error TEXT,
-        createdAt TEXT NOT NULL, settings TEXT, coverage TEXT
+      CREATE TABLE IF NOT EXISTS source_trash (
+        project TEXT REFERENCES projects(id), source TEXT, PRIMARY KEY(project, source)
       );
+      CREATE TABLE IF NOT EXISTS upload_versions (
+        file TEXT REFERENCES uploads(id), digest TEXT, name TEXT, content TEXT, saved TEXT, PRIMARY KEY(file,digest,name)
+      );
+      CREATE TABLE IF NOT EXISTS source_sets (
+        id TEXT PRIMARY KEY, project TEXT REFERENCES projects(id), name TEXT NOT NULL, choices TEXT NOT NULL, UNIQUE(project,name)
+      );
+      CREATE TABLE IF NOT EXISTS issue_defaults (
+        project TEXT PRIMARY KEY REFERENCES projects(id), repo TEXT REFERENCES repositories(id)
+      );
+      CREATE TABLE IF NOT EXISTS observation_cache (
+        project TEXT REFERENCES projects(id), key TEXT, observations TEXT NOT NULL, PRIMARY KEY(project,key)
+      );
+      CREATE TABLE IF NOT EXISTS uploads (
+        id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL,
+        digest TEXT NOT NULL, content TEXT NOT NULL, UNIQUE(projectId, name, digest)
+      );
+      CREATE TABLE IF NOT EXISTS repositories ${repositoryColumns};
+      CREATE TABLE IF NOT EXISTS analyses ${analysisColumns};
       CREATE INDEX IF NOT EXISTS analyses_source ON analyses(repoId, fingerprint, state);
       CREATE TABLE IF NOT EXISTS quest_sets (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, origin TEXT NOT NULL, questions TEXT NOT NULL,
@@ -79,13 +110,7 @@ export class Store {
         PRIMARY KEY (sessionId, questionId),
         FOREIGN KEY (sessionId, questionId) REFERENCES responses(sessionId, questionId)
       );
-      CREATE TABLE IF NOT EXISTS discoveries (
-        id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, questionId TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'Pending', cause TEXT, resolutionNote TEXT NOT NULL DEFAULT '',
-        createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, ${discoveryPriorityColumn},
-        UNIQUE (sessionId, questionId),
-        FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId)
-      );
+      CREATE TABLE IF NOT EXISTS discoveries ${discoveryTable};
       CREATE TABLE IF NOT EXISTS issue_connections (
         repoId TEXT PRIMARY KEY REFERENCES repositories(id), config TEXT NOT NULL
       );
@@ -101,6 +126,7 @@ export class Store {
       CREATE UNIQUE INDEX IF NOT EXISTS issue_publications_pending ON issue_publications(discoveryId)
         WHERE url IS NULL AND abandoned = 0;
     `);
+    this.migrateDiscoveries();
     this.db.prepare("UPDATE analyses SET state = 'failed', error = ? WHERE state = 'running'")
       .run('起動し直したため、前回の解析は中断されました。');
     this.transaction(() => {
@@ -111,9 +137,6 @@ export class Store {
       if (!this.db.prepare('PRAGMA table_info(analyses)').all().some(({ name }) => name === 'coverage')) {
         this.db.exec('ALTER TABLE analyses ADD COLUMN coverage TEXT');
       }
-      if (!this.db.prepare('PRAGMA table_info(discoveries)').all().some(({ name }) => name === 'priority')) {
-        this.db.exec(`ALTER TABLE discoveries ADD COLUMN ${discoveryPriorityColumn}`);
-      }
       const seeded = this.db.prepare(`INSERT OR IGNORE INTO quest_sets
         (id, title, origin, questions, analysisId, createdAt, projectId) VALUES (?, ?, ?, ?, null, ?, ?)`)
         .run(sampleSetId, '注文管理システム', JSON.stringify({ kind: 'sample', name: '注文管理サンプル', commit: null }),
@@ -123,6 +146,84 @@ export class Store {
       else this.addSampleDiagrams();
       this.backfillIncorrectAnswers();
     });
+    this.migrateAnalyses();
+    this.db.exec('CREATE INDEX IF NOT EXISTS analyses_project ON analyses(projectId, createdAt)');
+  }
+
+  private migrateAnalyses() {
+    if (this.db.prepare('PRAGMA table_info(analyses)').all().some(c => c.name === 'projectId')) return;
+    this.db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.transaction(() => {
+        this.db.exec(`CREATE TABLE project_analyses ${analysisColumns};
+        INSERT INTO project_analyses SELECT a.id, a.repoId, a.commitSha, a.fingerprint, a.state, a.sources,
+          a.result, a.error, a.createdAt, a.settings, a.coverage,
+          (SELECT projectId FROM repositories WHERE id = a.repoId) FROM analyses a;
+        DROP TABLE analyses;
+        ALTER TABLE project_analyses RENAME TO analyses;
+        CREATE INDEX analyses_source ON analyses(repoId, fingerprint, state);`);
+        if (this.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Analysis migration violated foreign keys');
+      });
+    } finally { this.db.exec('PRAGMA foreign_keys = ON'); }
+  }
+
+  archived(project: string, id: string) {
+    return !!this.db.prepare('SELECT 1 FROM source_trash WHERE project=? AND source=?').get(project,id);
+  }
+
+  replaceUpload(project: string, id: string, version: unknown, source: SelectedSource) {
+    this.transaction(() => {
+      const old = this.upload(project,id);
+      requireThat(!this.archived(project,id) && old.digest === version, '情報源を再読み込みしてください。',409);
+      requireThat(!this.db.prepare('SELECT 1 FROM uploads WHERE projectId=? AND name=? AND digest=? AND id<>?')
+        .get(project,source.path,source.digest,id), '同じ資料がすでに存在します。',409);
+      this.db.prepare('INSERT OR IGNORE INTO upload_versions VALUES (?,?,?,?,?)').run(id,old.digest,old.path,JSON.stringify(old),now());
+      this.db.prepare('UPDATE uploads SET name=?,digest=?,content=? WHERE projectId=? AND id=?')
+        .run(source.path,source.digest,JSON.stringify(source),project,id);
+    });
+  }
+
+  saveUpload(project: string, source: SelectedSource) {
+    const same = this.db.prepare('SELECT id FROM uploads WHERE projectId=? AND name=? AND digest=?').get(project,source.path,source.digest);
+    requireThat(!same || !this.archived(project,String(same.id)), '同じ資料がゴミ箱にあります。復元してください。',409);
+    this.db.prepare(`INSERT INTO uploads VALUES (?, ?, ?, ?, ?) ON CONFLICT(projectId, name, digest) DO NOTHING`)
+      .run(randomUUID(), project, source.path, source.digest, JSON.stringify(source));
+  }
+
+  uploads(project: string) {
+    return this.db.prepare("SELECT id, name, digest AS version, 'file' AS kind FROM uploads WHERE projectId = ? ORDER BY rowid")
+      .all(project) as unknown as ProjectSource[];
+  }
+
+  upload(project: string, id: string) {
+    const file = this.db.prepare('SELECT content FROM uploads WHERE id = ? AND projectId = ?').get(id, project);
+    if (!file) throw missing('ファイルが見つかりません。');
+    return parse<SelectedSource>(String(file.content));
+  }
+
+  projectHistory(project: string) {
+    return this.db.prepare(`SELECT id, createdAt, state, json_extract(coverage,'$.title') AS title,
+      json_array_length(coverage,'$.inputs') AS count FROM analyses
+      WHERE projectId = ? AND repoId IS NULL ORDER BY createdAt DESC LIMIT 30`).all(project);
+  }
+
+  private migrateDiscoveries() {
+    const columns = this.db.prepare('PRAGMA table_info(discoveries)').all();
+    if (columns.some(column => column.name === 'checkId')) return;
+    const priority = columns.some(column => column.name === 'priority') ? 'priority' : 'NULL';
+    this.db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.transaction(() => {
+        this.db.exec(`CREATE TABLE new_discoveries ${discoveryTable};
+          INSERT INTO new_discoveries SELECT id, sessionId, questionId, status, cause, resolutionNote,
+            createdAt, updatedAt, ${priority}, NULL, NULL FROM discoveries;
+          DROP TABLE discoveries;
+          ALTER TABLE new_discoveries RENAME TO discoveries;`);
+        if (this.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Discovery migration violated foreign keys');
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON');
+    }
   }
 
   private backfillIncorrectAnswers() {
@@ -232,9 +333,10 @@ export class Store {
     });
   }
 
-  repositories(projectId: string): Repository[] {
-    return this.db.prepare('SELECT id, url, defaultBranch, updatedAt FROM repositories WHERE projectId = ? ORDER BY updatedAt DESC')
+  repositories(projectId: string, includeTrash = false): Repository[] {
+    const repos = this.db.prepare('SELECT id, url, defaultBranch, updatedAt FROM repositories WHERE projectId = ? ORDER BY updatedAt DESC')
       .all(projectId) as unknown as Repository[];
+    return includeTrash ? repos : repos.filter(repo => !this.archived(projectId, repo.id));
   }
 
   repository(id: string, projectId: string): Repository {
@@ -285,10 +387,10 @@ export class Store {
       ORDER BY createdAt DESC LIMIT 1`).get(repoId, fingerprint, Number(requireQuestions)) as AnalysisJob | undefined;
   }
 
-  createAnalysis(id: string, repoId: string, commit: string, fingerprint: string, sources: SelectedSource[], settings = defaultAnalysisSettings, coverage?: AnalysisCoverage) {
-    this.db.prepare(`INSERT INTO analyses (id, repoId, commitSha, fingerprint, state, sources, createdAt, settings, coverage)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now(), JSON.stringify(settings), coverage ? JSON.stringify(coverage) : null);
+  createAnalysis(id: string, repoId: string | null, commit: string, fingerprint: string, sources: SelectedSource[], settings = defaultAnalysisSettings, coverage?: AnalysisCoverage, project?: string) {
+    this.db.prepare(`INSERT INTO analyses (id, repoId, commitSha, fingerprint, state, sources, createdAt, settings, coverage, projectId)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, (SELECT projectId FROM repositories WHERE id = ?)))`)
+      .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now(), JSON.stringify(settings), coverage ? JSON.stringify(coverage) : null, project ?? null, repoId);
   }
 
   finishAnalysis(id: string, result: AnalysisResult | null, error?: string) {
@@ -307,8 +409,8 @@ export class Store {
     const row = this.db.prepare(`SELECT analyses.id, analyses.repoId, state, error, quest_sets.id AS setId,
       COALESCE(json_array_length(quest_sets.questions), 0) AS registeredCount,
       (state = 'succeeded' AND quest_sets.id IS NULL AND COALESCE(json_array_length(result, '$.questions'), 0) > 0) AS pendingRegistration
-      FROM analyses JOIN repositories ON repositories.id = analyses.repoId
-      LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND repositories.projectId = ?`)
+      FROM analyses LEFT JOIN repositories ON repositories.id = analyses.repoId
+      LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND analyses.projectId = ?`)
       .get(id, projectId) as (Omit<AnalysisRegistration, 'pendingRegistration'> & { pendingRegistration: number }) | undefined;
     if (!row) throw missing('解析結果が見つかりません。');
     return { ...row, pendingRegistration: Boolean(row.pendingRegistration) };
@@ -324,20 +426,28 @@ export class Store {
   private registerCompletedAnalysis(id: string, projectId: string) {
     const analysis = this.analysis(id, projectId);
     if (analysis.setId || analysis.state !== 'succeeded' || !analysis.result?.questions.length) return;
-    const title = Array.from(repositoryName(analysis.url)).slice(0, 85).join('') + ' · ' + analysis.commit.slice(0, 10);
+    if (!analysis.repoId || !analysis.url) {
+      this.insertQuestSet(analysis, projectId, analysis.result.coverage?.title || 'プロジェクトQuest', analysis.result.questions);
+      return;
+    }
+    const base = analysis.result.coverage?.baseCommit;
+    const title = Array.from(repositoryName(analysis.url)).slice(0, base ? 65 : 85).join('') +
+      (base ? ' · 差分 ' + base.slice(0, 10) + ' → ' : ' · ') + analysis.commit.slice(0, 10);
     this.insertQuestSet(analysis, projectId, title, analysis.result.questions);
   }
 
   listAnalyses(repoId: string): AnalysisSummary[] {
-    return this.db.prepare(`SELECT analyses.id, commitSha as "commit", state, analyses.createdAt,
+    return this.db.prepare(`SELECT analyses.id, commitSha as "commit", json_extract(coverage, '$.baseCommit') AS baseCommit, state, analyses.createdAt,
+      (SELECT COUNT(*) FROM json_each(analyses.result, '$.findings') f
+        WHERE json_extract(f.value, '$.kind') IN ('Discrepancy', 'Undetermined')) AS checkCount,
       quest_sets.id as setId FROM analyses LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id
       WHERE repoId = ? ORDER BY analyses.createdAt DESC LIMIT 30`).all(repoId) as unknown as AnalysisSummary[];
   }
 
   analysis(id: string, projectId: string): Analysis {
     const row = this.db.prepare(`SELECT analyses.id, repoId, commitSha, state, result, error, analyses.createdAt, repositories.url, quest_sets.id AS setId
-      FROM analyses JOIN repositories ON repositories.id = analyses.repoId
-      LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND repositories.projectId = ?`)
+      FROM analyses LEFT JOIN repositories ON repositories.id = analyses.repoId
+      LEFT JOIN quest_sets ON quest_sets.analysisId = analyses.id WHERE analyses.id = ? AND analyses.projectId = ?`)
       .get(id, projectId) as AnalysisRow | undefined;
     if (!row) throw missing('解析結果が見つかりません。');
     return { id: row.id, state: row.state, commit: row.commitSha, repoId: row.repoId, url: row.url,
@@ -345,8 +455,7 @@ export class Store {
   }
 
   analysisInput(id: string, projectId: string) {
-    const row = this.db.prepare(`SELECT repoId, commitSha, sources, state, settings, coverage FROM analyses
-      JOIN repositories ON repositories.id = analyses.repoId WHERE analyses.id = ? AND repositories.projectId = ?`)
+    const row = this.db.prepare(`SELECT repoId, commitSha, sources, state, settings, coverage FROM analyses WHERE analyses.id = ? AND analyses.projectId = ?`)
       .get(id, projectId) as AnalysisInput | undefined;
     if (!row) throw missing('解析結果が見つかりません。');
     return { ...row, sources: parse<SelectedSource[]>(row.sources),
@@ -379,8 +488,11 @@ export class Store {
   }
 
   private insertQuestSet(analysis: Analysis, projectId: string, title: string, drafts: AnalysisResult['questions']) {
-    const origin: QuestOrigin = { kind: 'git', name: repositoryName(analysis.url), url: analysis.url,
-      commit: analysis.commit, repoId: analysis.repoId };
+    const inputs = analysis.result?.coverage?.inputs ?? [];
+    const origin: QuestOrigin = !analysis.repoId || !analysis.url
+      ? { kind: 'project', name: inputs.map(i => i.name).join('、'), inputs, commit: null }
+      : { kind: 'git', name: repositoryName(analysis.url), url: analysis.url,
+      commit: analysis.commit, baseCommit: analysis.result?.coverage?.baseCommit, repoId: analysis.repoId };
     const questions: Question[] = drafts.map((draft) => ({
       ...draft, id: randomUUID(), topic: analysis.result?.findings.find(({ id }) => id === draft.analysisId)?.title ?? title,
     }));
@@ -529,6 +641,18 @@ export class Store {
     this.db.prepare('UPDATE sessions SET position = ?, complete = ? WHERE id = ?').run(next, Number(next === total), id);
   }
 
+  recordCheck(checkId: string, findingId: unknown, projectId: string) {
+    const analysis = this.analysis(checkId, projectId);
+    const finding = analysis.result?.findings.find(item => item.id === findingId);
+    requireThat(analysis.state === 'succeeded' && finding &&
+      (finding.kind === 'Discrepancy' || finding.kind === 'Undetermined'), '仕様チェックの項目を選んでください。');
+    const timestamp = now();
+    this.db.prepare(`INSERT INTO discoveries (id, checkId, questionId, finding, createdAt, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(checkId, questionId) DO NOTHING`)
+      .run(randomUUID(), checkId, finding.id, JSON.stringify(finding), timestamp, timestamp);
+    return this.db.prepare('SELECT id FROM discoveries WHERE checkId = ? AND questionId = ?').get(checkId, finding.id);
+  }
+
   discoveries(projectId: string): Discovery[] {
     const rows = this.discoveryRows().all(projectId) as unknown as DiscoveryRow[];
     return rows.map(this.formatDiscovery);
@@ -551,23 +675,41 @@ export class Store {
     requireThat(status !== 'Resolved' || (cause && note), '解消するには原因と対応メモを入力してください。');
     const result = this.db.prepare(`UPDATE discoveries SET status = ?, cause = ?, resolutionNote = ?, updatedAt = ?,
       priority = CASE WHEN ? THEN ? ELSE priority END
-      WHERE id = ? AND sessionId IN (SELECT sessions.id FROM sessions JOIN quest_sets ON quest_sets.id = sessions.setId
-        WHERE quest_sets.projectId = ?)`).run(status, cause, note, now(), Number(priority !== undefined), priority ?? null, id, projectId);
+      WHERE id = ? AND (sessionId IN (SELECT sessions.id FROM sessions JOIN quest_sets ON quest_sets.id = sessions.setId
+        WHERE quest_sets.projectId = ?) OR checkId IN (SELECT id FROM analyses WHERE projectId = ?))`)
+      .run(status, cause, note, now(), Number(priority !== undefined), priority ?? null, id, projectId, projectId);
     if (!result.changes) throw missing('発見事項が見つかりません。');
     return this.discovery(id, projectId);
   }
 
   private discoveryRows(id?: string) {
-    return this.db.prepare(`SELECT discoveries.*,
+    return this.db.prepare(`SELECT discoveries.*, sessions.setId,
+      publication.connectionId || ':' || publication.number AS issueKey, publication.number AS issueNumber,
       CASE WHEN feedback.type IN ('RecognitionMismatch', 'Discomfort') THEN feedback.type ELSE 'IncorrectAnswer' END AS type,
       feedback.recognition, feedback.detail,
-      feedback.evidence AS userEvidence, responses.selected, quest_sets.title, quest_sets.origin, quest_sets.questions
-      FROM discoveries JOIN feedback USING (sessionId, questionId) JOIN responses USING(sessionId, questionId)
-      JOIN sessions ON sessions.id = discoveries.sessionId JOIN quest_sets ON quest_sets.id = sessions.setId
-      WHERE quest_sets.projectId = ? ${id ? 'AND discoveries.id = ?' : ''} ORDER BY discoveries.createdAt DESC`);
+      feedback.evidence AS userEvidence, responses.selected, quest_sets.title, COALESCE(quest_sets.origin, CASE WHEN analyses.repoId IS NULL THEN
+        json_object('kind','project','commit',NULL,'name','プロジェクト','inputs',json_extract(analyses.coverage,'$.inputs'))
+        ELSE json_object('kind', 'git', 'url', repositories.url,
+        'repoId', repositories.id, 'commit', analyses.commitSha) END) AS origin, quest_sets.questions
+      FROM discoveries LEFT JOIN feedback USING (sessionId, questionId) LEFT JOIN responses USING(sessionId, questionId)
+      LEFT JOIN sessions ON sessions.id = discoveries.sessionId LEFT JOIN quest_sets ON quest_sets.id = sessions.setId
+      LEFT JOIN issue_publications publication ON publication.rowid = (SELECT rowid FROM issue_publications
+        WHERE discoveryId = discoveries.id AND url IS NOT NULL ORDER BY rowid DESC LIMIT 1)
+      LEFT JOIN analyses ON analyses.id = discoveries.checkId LEFT JOIN repositories ON repositories.id = analyses.repoId
+      WHERE COALESCE(quest_sets.projectId, analyses.projectId) = ? ${id ? 'AND discoveries.id = ?' : ''} ORDER BY discoveries.createdAt DESC`);
   }
 
-  private formatDiscovery({ questions, origin, ...row }: DiscoveryRow): Discovery {
+  private formatDiscovery({ questions, origin, finding, ...row }: DiscoveryRow): Discovery {
+    if (finding) {
+      const check = parse<Finding>(finding);
+      const git = parse<QuestOrigin>(origin);
+      if (git.kind === 'git') git.name = repositoryName(git.url);
+      if (git.kind === 'project') git.name = (git.inputs ?? []).map(i => i.name).join('、');
+      return { ...row, origin: git, title: git.name + ' · 仕様チェック', recognition: '', userEvidence: '',
+        type: check.kind === 'Discrepancy' ? 'Discrepancy' : 'Undetermined', detail: check.detail,
+        question: { id: check.id, topic: check.title, prompt: check.title, evidence: check.evidence,
+          choices: [], correctIndex: -1, explanation: check.detail } };
+    }
     const question = parse<Question[]>(questions).find((item) => item.id === row.questionId);
     if (!question) throw missing('発見事項に対応する問題が見つかりません。');
     return { ...row, origin: parse<QuestOrigin>(origin), question };

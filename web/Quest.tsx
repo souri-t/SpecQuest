@@ -49,14 +49,14 @@ export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; 
 
   return <>
     <Heading title="Quest" purpose="クイズに答えて仕様の理解を確かめる">
-      <Button variant="outlined" onClick={() => go('/repositories')} startIcon={<Icon name="git" />}>Gitから出題を作る</Button>
+      <Button variant="outlined" onClick={() => go('/sources')} startIcon={<Icon name="git" />}>Questを作成</Button>
     </Heading>
     <ErrorNotice message={error} />
     {!sets && !error && <CircularProgress size={25} aria-label="読み込み中" />}
     {sets?.length === 0 && <section className="panel empty-state">
       <span className="tile-icon"><Icon name="quest" size={25} /></span>
       <h2>このプロジェクトにはまだQuestがありません</h2>
-      <p>リポジトリの資料を解析し、出題する問題を承認すると、ここに表示されます。</p>
+      <p>情報源を追加して「Questを作成」から出題に使う資料を選んでください。</p>
     </section>}
     <div className="quest-list">
       {sets?.map((set) => <article className="panel set-row" key={set.id}>
@@ -64,7 +64,7 @@ export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; 
         <div className="set-title"><h2>{set.title}</h2><p>{set.origin.name} <span aria-hidden="true">·</span> {set.count}問
           {set.origin.commit && <> <span aria-hidden="true">·</span> <code>{set.origin.commit.slice(0, 8)}</code></>}</p></div>
         <div className="button-row set-actions">
-          {set.completedSession && <Button onClick={() => go('/discoveries')}>前回の振り返り</Button>}
+          {set.completedSession && <Button onClick={() => go('/quest?session=' + set.completedSession)}>前回の振り返り</Button>}
           <Button variant={set.activeSession ? 'contained' : 'outlined'} disabled={busy} onClick={() => begin(set.id)}>
             {set.activeSession ? '途中から再開' : 'Questを始める'}
           </Button>
@@ -208,10 +208,10 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
       <aside className="quest-aside" aria-label="クエスト情報">
         <section className="panel sidebar-panel">
           <div className="aside-title"><span className="tile-icon small"><Icon name="source" size={19} /></span><h2>出題のもと</h2></div>
-          <strong>{origin.name}</strong>
-          {origin.commit ? <div className="aside-metadata"><Icon name="git" size={15} /><code>{origin.commit.slice(0, 10)}</code></div>
+          {origin.kind !== 'project' && <strong>{origin.name}</strong>}
+          {origin.kind === 'project' ? origin.inputs.map(i => <p key={i.id} className="breakable">{i.name} · <code>{i.version.slice(0, 10)}</code></p>) : origin.commit ? <div className="aside-metadata"><Icon name="git" size={15} /><code>{origin.commit.slice(0, 10)}</code></div>
             : <p>注文のキャンセル、在庫引当、返品など、5つの業務ルールを確認します。</p>}
-          <div className="aside-tokens"><Tone>{origin.kind === 'sample' ? 'サンプル資料' : 'Gitリポジトリ'}</Tone></div>
+          <div className="aside-tokens"><Tone>{origin.kind === 'sample' ? 'サンプル資料' : origin.kind === 'project' ? '情報源 ' + origin.inputs.length + '件' : 'Gitリポジトリ'}</Tone></div>
         </section>
         <section className="note-panel">
           <span className="note-icon"><Icon name="light" size={20} /></span>

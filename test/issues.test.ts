@@ -121,6 +121,9 @@ test('repository-scoped Issue settings, draft, publication and recovery', async 
     await request(path, 'POST', { ...post, connectionId: 'changed' }, 409);
     const created = await request<DiscoveryIssues>(path, 'POST', post);
     assert.deepEqual(created.link, { url: target.link, number: 7 });
+    const linked = store.discovery(discovery.id, defaultProjectId);
+    assert.equal(linked.issueNumber, 7);
+    assert.equal(linked.issueKey, view.connectionId + ':7');
     const creates = sent.creates;
     await request(path, 'POST', post);
     await request(path, 'POST', { ...post, requestId: randomUUID() }, 409);
@@ -143,4 +146,19 @@ test('repository-scoped Issue settings, draft, publication and recovery', async 
     assert.equal(saved.linkedToCurrentConnection, true);
   }
   assert.deepEqual(sent, { creates: 3, comments: 3 });
+  store.createAnalysis('multi',null,'','multi',[],undefined,{inputs:[],files:0,testFiles:0,excludedFiles:0,unreadable:[]},defaultProjectId);
+  store.finishAndRegisterAnalysis('multi',defaultProjectId,{coverage:{inputs:[],files:0,testFiles:0,excludedFiles:0,unreadable:[]},
+    questions:[], findings:[{id:'unclear',title:'注文期限',detail:'要確認',kind:'Undetermined',evidence:sampleQuestions[0].evidence}]});
+  const record = store.recordCheck('multi','unclear',defaultProjectId);
+  const route = '/discoveries/'+record!.id+'/issue';
+  await request('/issue-default','PUT',{id:'github'});
+  assert.equal((await request<DiscoveryIssues>(route)).repository?.id,'github');
+  await request(route+'?target=other','GET',undefined,404);
+  const chosen = await request<DiscoveryIssues>(route+'?target=gitea');
+  assert.equal(chosen.targets?.length,3);
+  const data={...draft,target:'gitea',issueNumber:null,confirmed:true,connectionId:chosen.connectionId,requestId:randomUUID()};
+  await request(route,'POST',{...data,target:'github'},409);
+  assert.equal((await request<DiscoveryIssues>(route,'POST',data)).link?.url,providers[2].link);
+  assert.equal((await request<DiscoveryIssues>(route)).repository?.id,'gitea');
+  assert.equal((await request<DiscoveryIssues>(route+'?target=github')).linkedToCurrentConnection,false);
 });

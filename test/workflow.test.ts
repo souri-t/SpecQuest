@@ -17,7 +17,7 @@ import { sampleQuestions } from '../server/sample.js';
 import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
 import type {
   Analysis, AnalysisJob, AnalysisRegistration, AnalysisSettings, Branches, CommitEntry, Diagram, Discovery, Preview, Project, QuestSetReference, Repository,
-  RepositoryAnalysisScope, SelectedSource, Session, SessionReference, SourceTree,
+  ProjectSource, RepositoryAnalysisScope, SelectedSource, Session, SessionReference, SourceTree,
 } from '../shared/contracts.js';
 
 const mermaidDiagram: Diagram = {
@@ -162,6 +162,7 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   t.after(() => target.server.close());
   process.env.SSL_CERT_FILE = target.cert;
   let runs = 0;
+  const projectCalls: SelectedSource[][] = [];
   let automaticRuns = 0;
   let mapBatches = 0;
   const usedSettings: AnalysisSettings[] = [];
@@ -172,6 +173,29 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
     if (runs === 1) throw new Problem(429, 'テスト上の利用上限');
     return validateAnalysis(makeResult(sources), sources);
   }, analyzeRepository: async (sources, settings) => {
+    if (sources[0]?.input) {
+      projectCalls.push(sources);
+      const refs = sources.filter(s => s.path === 'docs/spec.md' || s.input?.kind === 'file').map(s =>
+        ({ sourceId: s.id, start: 1, end: s.end, quote: s.values.join('\n').trim() }));
+      return validateAnalysis({ findings: [
+        { id: 'order', kind: 'Documented', title: '注文', detail: '受付期限', evidence: refs },
+        { id: 'check', kind: 'Undetermined', title: '条件', detail: '要確認', evidence: refs },
+      ], questions: [{ analysisId: 'order', prompt: '注文の期限は？', choices: ['6時間','12時間','24時間','48時間'],
+        correctIndex: 2, explanation: '受付は24時間までです。' }] }, sources);
+    }
+    if (sources[0]?.revision) {
+      const docs = sources.filter(s => s.path === 'docs/spec.md');
+      assert.deepEqual(docs.map(s => s.revision?.side), ['before', 'after']);
+      assert.ok(!sources.some(s => s.path.includes('test') || s.path.startsWith('checks/')));
+      const code = sources.find(s => s.path === 'src/cancel.js');
+      assert.ok(code && code.revision?.side === 'context');
+      const ref = (source: SelectedSource) => ({ sourceId: source.id, start: 1, end: source.end, quote: source.values.join('\n').trim() });
+      return validateAnalysis({ findings: [
+        { id: 'changed', kind: 'Documented', title: '発送後の取消', detail: '発送後も取り消せるようになった。', evidence: docs.map(ref) },
+        { id: 'unclear', kind: 'Undetermined', title: '返金条件', detail: '返金の条件を要確認。', evidence: [ref(code)] },
+      ], questions: [{ analysisId: 'changed', prompt: '発送後の取消はどう変わりましたか？', choices: ['可能になった', '不可になった', '承認が必要', '変更なし'],
+        correctIndex: 0, explanation: '発送後も取り消せます。' }] }, sources);
+    }
     automaticRuns++;
     if (automaticRuns === 1) throw new Problem(429, 'テスト上の利用上限');
     if (settings.effort === 'medium') return { findings: [], questions: [] };
@@ -458,6 +482,36 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   await request(scoped('/sessions/' + session.id), 'GET', undefined, 404);
   await request(scoped(questionUrl + '/feedback'), 'PUT', feedback, 404);
   await request(scoped(discovery), 'PATCH', { status: 'Investigating' }, 404);
+  const compare = path + '/analysis-scope?commit=' + updated + '&baseCommit=';
+  await request(compare + updated, 'GET', undefined, 400);
+  await request(compare + 'bad', 'GET', undefined, 400);
+  const range = await request<RepositoryAnalysisScope>(compare + commit);
+  assert.equal(range.included.find(f => f.path === 'docs/spec.md')?.change, 'modified');
+  assert.equal(range.included.find(f => f.path === 'docs/note-0.md')?.change, 'added');
+  const reverse = await request<RepositoryAnalysisScope>(path + '/analysis-scope?commit=' + commit + '&baseCommit=' + updated);
+  assert.equal(reverse.included.find(f => f.path === 'docs/note-0.md')?.change, 'deleted');
+  const diffRequest = { ...autoRequest, baseCommit: commit, confirmed: true };
+  const diff = await request<AnalysisJob>(path + '/analyses', 'POST', diffRequest, 202);
+  assert.notEqual(diff.id, automatic.id);
+  const result = await request<Analysis>('/analyses/' + diff.id);
+  assert.ok(result.setId, result.error ?? '');
+  assert.deepEqual(result.result?.questions[0].evidence.map(e => e.revision?.commit), [commit, updated]);
+  assert.equal((await request<AnalysisJob>(path + '/analyses', 'POST', diffRequest, 202)).id, diff.id);
+  const checks = '/analyses/' + diff.id + '/checks';
+  const input = { findingId: 'unclear' };
+  await request(scoped(checks), 'POST', input, 404);
+  await request(checks, 'POST', { findingId: 'changed' }, 400);
+  const savedCheck = await request<{ id: string }>(checks, 'POST', input);
+  assert.deepEqual(await request(checks, 'POST', input), savedCheck);
+  const checkPath = '/discoveries/' + savedCheck.id;
+  await request(scoped(checkPath), 'PATCH', { status: 'Investigating' }, 404);
+  const check = await request<Discovery>(checkPath, 'PATCH', { status: 'Investigating', priority: 'High' });
+  assert.equal(check.type, 'Undetermined');
+  assert.equal(check.sessionId, null);
+  assert.equal(check.priority, 'High');
+  assert.equal(check.origin.commit, updated);
+  assert.equal((await request<Discovery[]>(scoped('/discoveries'))).length, 0);
+  assert.equal((await request<Discovery[]>('/discoveries')).filter(d => d.checkId === diff.id).length, 1);
   const otherExclusions = '/projects/' + project.id + '/source-exclusions';
   assert.deepEqual(await request(otherExclusions), { rules: defaultExclusions });
   const secondRegistration = await request<Repository>(scoped('/repositories'), 'POST', { url: target.base + '/public.git' }, 201);
@@ -479,6 +533,76 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   await request('/repositories/' + secondRegistration.id + '/branches', 'GET', undefined, 404);
   assert.equal((await request<Branches>(scoped('/repositories/' + secondRegistration.id + '/branches'))).branches[0].commit, updated);
   assert.equal((await request<Project[]>('/projects')).find(({ id }) => id === project.id)?.repositoryCount, 1);
+
+  async function upload(name: string, body: string, expected = 201) {
+    const res = await fetch(origin + '/api/uploads?name=' + encodeURIComponent(name), {
+      method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body,
+    });
+    assert.equal(res.status, expected, await res.text());
+  }
+  await upload('期限.md', '注文の受付期限は24時間');
+  await upload('期限.md', '注文の受付期限は24時間');
+  await upload('メモ.txt', 'OFF_ONLY');
+  await upload('../invalid.md', 'bad', 400);
+  await upload('.env', 'bad', 422);
+  const all = await request<ProjectSource[]>('/sources');
+  assert.equal(all.length, 4);
+  assert.equal((await request<ProjectSource[]>(scoped('/sources'))).length, 1);
+  const files = all.filter(i => i.kind === 'file');
+  const previewRoute = '/project-analyses/preview';
+  await request(scoped(previewRoute), 'POST', { inputs: files }, 404);
+  await request(previewRoute, 'POST', { inputs: [] }, 400);
+  assert.deepEqual(await request(previewRoute, 'POST', { inputs: files }),
+    { reused: 0, analyzed: 2, files: 2, missing: 2, unreadable: 0 });
+  assert.equal(projectCalls.length, 0);
+  assert.deepEqual(await request('/project-analyses'), []);
+  const runQuest = async (inputs: ProjectSource[]) => {
+    const job = await request<AnalysisJob>('/project-analyses', 'POST', { inputs, title: '混合テスト', confirmed: true }, 202);
+    const result = await request<Analysis>('/analyses/' + job.id);
+    assert.ok(result.setId, result.error ?? '');
+    assert.equal(result.repoId, null);
+    assert.deepEqual(result.result?.coverage?.inputs, inputs);
+    return result;
+  };
+  const mixedJob = await runQuest(all.filter(i => i.name !== 'メモ.txt'));
+  assert.equal(new Set(projectCalls[0].map(s => s.id)).size, projectCalls[0].length);
+  assert.ok(!JSON.stringify(projectCalls[0]).includes('OFF_ONLY'));
+  assert.equal(new Set(mixedJob.result?.questions[0].evidence.map(e => e.input?.id)).size, 3);
+  const fileJob = await runQuest(files);
+  assert.equal(projectCalls[1].length, 2);
+  assert.ok(projectCalls[1].every(s => s.input?.kind === 'file'));
+  const start = await request<SessionReference>('/sets/' + fileJob.setId + '/start', 'POST');
+  const fileSession = await request<Session>('/sessions/' + start.id);
+  assert.equal(fileSession.origin.kind, 'project');
+  assert.equal(fileSession.title, '混合テスト');
+  const saved = await request<{id: string}>('/analyses/' + fileJob.id + '/checks', 'POST', { findingId: 'check' });
+  assert.equal(store.discovery(saved.id, defaultProjectId).origin.kind, 'project');
+  assert.equal((await request<unknown[]>('/project-analyses')).length, 2);
+  await request(scoped('/analyses/' + fileJob.id), 'GET', undefined, 404);
+  await request(scoped('/project-analyses'), 'POST', { inputs: files, confirmed: true }, 404);
+  await request('/project-analyses', 'POST', { inputs: [], confirmed: true }, 400);
+  await request('/project-analyses', 'POST', { inputs: files }, 400);
+  await request('/project-analyses', 'POST', { inputs: [{...files[0], version: 'stale'}], confirmed: true }, 409);
+  assert.equal(projectCalls.length, 2);
+  await git(['push',join(remote,'public.git'),commit+':refs/heads/old']);
+  await request(path+'/refresh','POST');
+  const branchInput = {...all.find(s=>s.id===id)!, branch:'old', version:commit};
+  const branchJob = await runQuest([branchInput]);
+  assert.equal(branchJob.result?.questions[0].evidence[0].input?.version,commit);
+  await request('/project-analyses','POST',{inputs:[{...branchInput,branch:'gone'}],confirmed:true},409);
+  await request('/project-analyses','POST',{inputs:[branchInput],options:{count:21},confirmed:true},400);
+  await request('/sources/'+id,'PATCH',{action:'trash'});
+  await request('/project-analyses','POST',{inputs:[branchInput],confirmed:true},404);
+  await request('/sources/'+id,'PATCH',{action:'restore'});
+  const pinned = {...branchInput,branch:'main',pin:commit};
+  await runQuest([pinned]);
+  const preset = await request<{id:string}>('/source-sets','POST',{name:'比較',choices:[pinned,files[0]]});
+  await request(scoped('/source-sets'),'POST',{id:preset.id,remove:true},404);
+  const library = await request<{sets:{choices:ProjectSource[]}[]}>('/source-library');
+  assert.equal(library.sets[0].choices[0].pin,commit);
+  assert.equal(library.sets[0].choices[1].id,files[0].id);
+  await request('/source-sets','POST',{id:preset.id,name:'比較',choices:files});
+  await request('/source-sets','POST',{id:preset.id,remove:true});
 });
 
 test('optional comments are retained for all feedback types and can be reopened after completion', async (t) => {
@@ -618,4 +742,32 @@ test('existing repository exclusions merge into their project once', async (t) =
   } finally {
     reopened.db.close();
   }
+});
+
+test('diff analysis requires evidence of change and checks discrepancies only in the target', async () => {
+  const sources: SelectedSource[] = (['before', 'after', 'context'] as const).map((side, index) => ({
+    id: 'S' + index, path: index === 2 ? 'api.ts' : 'rule.md', kind: index === 2 ? 'code' : 'document',
+    unit: 'line', values: [['12時間', '24時間', 'const limit = 12'][index]], start: 1, end: 1, total: 1, digest: String(index),
+    revision: { side, commit: index === 0 ? 'old' : 'new', change: index === 2 ? undefined : 'modified' },
+  }));
+  const result = await generateRepositoryAnalysis(sources, defaultAnalysisSettings, async (_schema, prompt, raw) => {
+    assert.match(prompt, /差分Quest/);
+    const input = raw as { passages?: { id: string }[]; findings?: unknown[]; questions?: unknown[] };
+    const finding = (id: string, kind: string, evidenceIds: string[]) => ({ id, kind, evidenceIds, title: id, detail: '取消期限' });
+    const findings = [finding('change', 'Documented', ['before-P1', 'after-P2']),
+      finding('conflict', 'Discrepancy', ['after-P2', 'context-P3']),
+      finding('invalid', 'Discrepancy', ['before-P1', 'context-P3']),
+      finding('same', 'Implemented', ['context-P3'])];
+    if (input.passages) return { observations: findings };
+    if (input.findings) {
+      assert.equal(input.findings.length, 3);
+      assert.equal(input.questions?.length, 1);
+      return { findingIds: ['change', 'conflict', 'same'], questions: [{ index: 0, scope: 'external', supported: true }] };
+    }
+    return { findings, questions: ['change', 'same'].map(analysisId => ({ analysisId, prompt: '文書上の新しい期限は？',
+      choices: ['6時間', '12時間', '24時間', '48時間'], correctIndex: 2, explanation: '文書では24時間に変更。' })) };
+  });
+  assert.deepEqual(result.questions[0].evidence.map(e => e.revision?.commit), ['old', 'new']);
+  assert.deepEqual(result.omitted, { findings: 1, questions: 1 });
+  assert.equal(result.findings.filter(f => f.kind === 'Discrepancy').length, 1);
 });

@@ -2,35 +2,35 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button, Dialog, DialogActions, DialogContent, DialogTitle, TextField } from '@mui/material';
 import type { Project } from '../shared/contracts';
-import { api, ErrorNotice, errorMessage, Heading, Icon, Tone } from './ui';
+import { api, ErrorNotice, errorMessage, Heading, Icon } from './ui';
 import { SourceExclusionsDialog } from './SourceExclusions';
 
 interface ProjectsProps {
   projects: Project[];
-  activeId: string;
+
   onOpen: (id: string) => void;
   onSave: (project: Project) => void;
 }
 
-export function Projects({ projects, activeId, onOpen, onSave }: ProjectsProps) {
+export function Projects({ projects, onOpen, onSave }: ProjectsProps) {
   const [editing, setEditing] = useState<Project | 'new' | null>(null);
   const [exclusionsProject, setExclusionsProject] = useState<Project | null>(null);
 
   return <>
-    <Heading title="プロジェクト管理" purpose="プロジェクトごとにリポジトリと解析ルールを管理する">
+    <Heading title="プロジェクト" purpose="資料を集めて、仕様の理解を確かめる">
       <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setEditing('new')}>プロジェクトを作成</Button>
     </Heading>
     <section className="project-grid" aria-label="プロジェクト一覧">
       {projects.map((project) => <article className="panel project-card" key={project.id}>
         <header>
           <span className="tile-icon"><Icon name="layers" size={23} /></span>
-          {project.id === activeId && <Tone>選択中</Tone>}
+          <span className="muted">情報源 {project.fileCount + project.repositoryCount}件</span>
         </header>
         <h2>{project.name}</h2>
-        <p><Icon name="git" size={16} />リポジトリ {project.repositoryCount} 件</p>
+        <p><Icon name="git" size={16} />リポジトリ {project.repositoryCount}件　ファイル {project.fileCount}件</p>
         <div className="button-row">
-          <Button variant="outlined" onClick={() => onOpen(project.id)}>リポジトリを管理</Button>
-          <Button onClick={() => setExclusionsProject(project)}>解析対象の除外設定</Button>
+          <Button variant="outlined" onClick={() => onOpen(project.id)}>開く</Button>
+          <Button onClick={() => setExclusionsProject(project)}>除外設定</Button>
           <Button onClick={() => setEditing(project)} aria-label={project.name + ' の名前を変更'}>名前を変更</Button>
         </div>
       </article>)}
@@ -38,7 +38,7 @@ export function Projects({ projects, activeId, onOpen, onSave }: ProjectsProps) 
     {exclusionsProject && <SourceExclusionsDialog projectId={exclusionsProject.id}
       onClose={() => setExclusionsProject(null)} onSave={() => setExclusionsProject(null)} />}
     {editing && <ProjectDialog project={editing === 'new' ? null : editing} onClose={() => setEditing(null)}
-      onSave={(project) => { onSave(project); setEditing(null); }} />}
+      onSave={(project) => { onSave(project); setEditing(null); if (editing === 'new') onOpen(project.id); }} />}
   </>;
 }
 

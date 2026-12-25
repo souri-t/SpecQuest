@@ -11,7 +11,29 @@ type PrioritySelection = DiscoveryPriority | 'unset';
 const priorityLabels: Record<PrioritySelection, string> = { High: '高', Medium: '中', Low: '低', unset: '未設定' };
 const priorityOrder = [...discoveryPriorities, null];
 
-export function Discoveries({ go }: { go: Navigate }) {
+const groups = { none: 'なし', topic: '機能', repository: 'リポジトリ', quest: 'Quest', issue: 'Issue' };
+type Group = keyof typeof groups;
+function groupItems(items: Discovery[], by: Group) {
+  const result = new Map<string, { label: string; rows: Discovery[] }>();
+  for (const item of items) {
+    const repo = item.origin.kind === 'git' ? item.origin.repoId : item.origin.kind === 'project' ? item.origin.inputs.map(i => i.id).sort().join('/') : 'sample';
+    const [key, label] = {
+      none: ['', ''],
+      topic: [repo + ':' + item.question.topic, item.origin.name + ' / ' + item.question.topic],
+      repository: [repo, item.origin.kind === 'git' ? item.origin.url : item.origin.name],
+      quest: [item.setId ?? 'checks', item.setId ? item.title : '仕様チェック（Quest外）'],
+      issue: [item.issueKey ?? 'unlinked', item.issueNumber ? item.origin.name + ' #' + item.issueNumber : 'Issue未連携'],
+    }[by];
+    const group = result.get(key) ?? { label, rows: [] };
+    group.rows.push(item);
+    result.set(key, group);
+  }
+  return Array.from(result);
+}
+
+export function Discoveries({ go, itemId }: { go: Navigate; itemId: string | null }) {
+  const [group, setGroup] = useState<Group>('none');
+  const [revision, refresh] = useState(0);
   const [items, setItems] = useState<Discovery[] | null>(null);
   const [error, setError] = useState('');
   const [type, setType] = useState<DiscoveryFeedbackType | ''>('');
@@ -24,7 +46,14 @@ export function Discoveries({ go }: { go: Navigate }) {
     api<Discovery[]>('/discoveries').then((value) => alive && setItems(value))
       .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
-  }, []);
+  }, [revision]);
+  useEffect(() => {
+    if (itemId && items) setDetail(items.find(item => item.id === itemId) ?? null);
+  }, [itemId, items]);
+  function close() {
+    setDetail(null);
+    if (itemId) go('/discoveries', true);
+  }
   const visible = (items ?? []).filter((item) => (!type || item.type === type) && (!status || item.status === status) &&
     (priority === 'all' || (item.priority ?? 'unset') === priority));
   if (sort === 'priority') {
@@ -32,7 +61,7 @@ export function Discoveries({ go }: { go: Navigate }) {
   }
 
   return <>
-    <Heading title="Discovery Log" purpose="回答で見つかった認識のずれを記録し、対応を追う" />
+    <Heading title="Discovery Log" purpose="回答や仕様チェックで見つかった疑問を記録し、対応を追う" />
     <ErrorNotice message={error} />
     {!items && !error && <CircularProgress size={25} aria-label="読み込み中" />}
     {items && <>
@@ -45,7 +74,11 @@ export function Discoveries({ go }: { go: Navigate }) {
             <div><span>{label}</span><strong>{value}<small> 件</small></strong></div></div>)}
       </section>
       <section className="panel workspace-panel">
-        <div className="workspace-heading"><div><h2>発見事項</h2><p>{visible.length}件を表示</p></div></div>
+        <div className="workspace-heading"><div><h2>発見事項</h2><p>{visible.length}件を表示</p></div>
+          <TextField select label="グループ化" value={group} sx={{ maxWidth: 190 }}
+            onChange={event => setGroup(event.target.value as Group)}>
+            {Object.entries(groups).map(([id, label]) => <MenuItem key={id} value={id}>{label}</MenuItem>)}
+          </TextField></div>
         <div className="revision-fields log-filters">
           <TextField select label="種別" value={type} onChange={(event) => setType(event.target.value as DiscoveryFeedbackType | '')}>
             <MenuItem value="">すべての種別</MenuItem>
@@ -68,30 +101,36 @@ export function Discoveries({ go }: { go: Navigate }) {
         {!visible.length && <div className="empty-state inline-empty">
           <span className="tile-icon"><Icon name="log" size={25} /></span>
           <h3>{items.length ? '条件に合う発見事項がありません' : '発見事項はまだありません'}</h3>
-          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questの振り返りを保存すると、不正解、認識差異、違和感がここに表示されます。'}</p>
+          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questの振り返りや仕様チェックから発見事項を登録できます。'}</p>
           {!items.length && <Button variant="outlined" onClick={() => go('/quest')}>Questを開く</Button>}
         </div>}
-        {visible.map((item) => <button type="button" className="log-row" onClick={() => setDetail(item)} key={item.id}>
+        <div key={group}>{groupItems(visible, group).map(([key, { label, rows }]) => {
+          const contents = rows.map(item => <button type="button" className="log-row" onClick={() => setDetail(item)} key={item.id}>
           <div className="log-row-main"><div className="log-row-meta">
             <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
             <Tone tone={item.priority === 'High' ? 'amber' : 'neutral'}>優先度 {priorityLabels[item.priority ?? 'unset']}</Tone>
+            {item.issueNumber && <Tone tone="green">Issue #{item.issueNumber}</Tone>}
             <span>{item.title}</span><span>{dateLabel(item.createdAt)}</span></div>
           <strong>{item.question.prompt}</strong>
           <span className="log-comment">{item.recognition || item.detail || 'コメントなし'}</span></div>
           <Tone tone={item.status === 'Resolved' ? 'green' : 'neutral'}>{statusLabels[item.status]}</Tone>
           <Icon name="chevron" size={17} />
-        </button>)}
+        </button>);
+          return group === 'none' ? contents : <details open key={key} className="log-group">
+            <summary>{label} · {rows.length}件（未解消 {rows.filter(row => row.status !== 'Resolved').length}件）</summary>
+            {contents}</details>;
+        })}</div>
       </section>
     </>}
-    {detail && <DiscoveryDialog item={detail} onClose={() => setDetail(null)} onSettings={(id) => go('/repositories?repo=' + id)} onSave={(result) => {
+    {detail && <DiscoveryDialog item={detail} onClose={close} onRefresh={() => refresh(n => n + 1)} onSettings={(id) => go('/repositories?repo=' + id)} onSave={(result) => {
       setItems((current) => current?.map((item) => item.id === result.id ? result : item) ?? null);
-      setDetail(null);
+      close();
     }} />}
   </>;
 }
 
-function DiscoveryDialog({ item, onClose, onSave, onSettings }: {
-  item: Discovery; onClose: () => void; onSave: (item: Discovery) => void; onSettings: (id: string) => void;
+function DiscoveryDialog({ item, onClose, onSave, onSettings, onRefresh }: {
+  item: Discovery; onRefresh: () => void; onClose: () => void; onSave: (item: Discovery) => void; onSettings: (id: string) => void;
 }) {
   const [status, setStatus] = useState(item.status);
   const [priority, setPriority] = useState<PrioritySelection>(item.priority ?? 'unset');
@@ -125,14 +164,14 @@ function DiscoveryDialog({ item, onClose, onSave, onSettings }: {
             <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
             <h3>{question.prompt}</h3>
             {question.diagram && <DiagramFigure diagram={question.diagram} />}
-            <div className="answer-summary"><span>自分の回答</span><strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
-            <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>
+            {item.selected === null ? <p>{item.detail}</p> : <><div className="answer-summary"><span>自分の回答</span><strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
+            <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div></>}
             <Evidence evidence={question.evidence} commit={item.origin.commit} />
-            <dl className="discovery-fields">
+            {!item.checkId && <dl className="discovery-fields">
               <dt>認識していた仕様</dt><dd>{item.recognition || '入力なし'}</dd>
               <dt>コメント</dt><dd>{item.detail || '入力なし'}</dd>
               <dt>根拠・関連資料</dt><dd>{item.userEvidence || '入力なし'}</dd>
-            </dl>
+            </dl>}
           </div>
           <div className="form-stack">
             <div className="button-row"><Button variant="outlined" type="button" disabled={busy}
@@ -158,6 +197,6 @@ function DiscoveryDialog({ item, onClose, onSave, onSettings }: {
         <Button type="submit" variant="contained" disabled={busy || (status === 'Resolved' && (!cause || !note.trim()))}>対応を保存</Button></DialogActions>
     </form>
   </Dialog>
-    {issue && <DiscoveryIssueDialog item={item} onClose={() => setIssue(false)} onSettings={onSettings} />}
+    {issue && <DiscoveryIssueDialog item={item} onClose={() => { setIssue(false); onRefresh(); }} onSettings={onSettings} />}
   </>;
 }

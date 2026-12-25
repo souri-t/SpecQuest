@@ -5,6 +5,7 @@ import { Alert, CircularProgress, CssBaseline, ThemeProvider, createTheme } from
 import { Quest } from './Quest';
 import { Repositories } from './Repositories';
 import { Discoveries } from './Discoveries';
+import { Sources } from './Sources';
 import { Projects } from './Projects';
 import { api, ErrorNotice, errorMessage, Icon } from './ui';
 import type { IconName } from './ui';
@@ -35,16 +36,17 @@ const theme = createTheme({
 });
 
 const links: { href: string; label: string; icon: IconName }[] = [
+  { href: '/', label: 'プロジェクト', icon: 'folder' },
+  { href: '/sources', label: '情報源', icon: 'layers' },
   { href: '/quest', label: 'Quest', icon: 'quest' },
   { href: '/discoveries', label: 'Discovery Log', icon: 'log' },
-  { href: '/repositories', label: 'リポジトリ', icon: 'git' },
-  { href: '/admin', label: '管理', icon: 'settings' },
+
 ];
 const currentUrl = () => window.location.pathname + window.location.search;
 
 function projectPath(path: string, projectId: string) {
   const url = new URL(path, window.location.origin);
-  if (projectId === defaultProjectId) url.searchParams.delete('project');
+  if (url.pathname === '/' || projectId === defaultProjectId) url.searchParams.delete('project');
   else url.searchParams.set('project', projectId);
   return url.pathname + url.search;
 }
@@ -54,10 +56,10 @@ function App() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [error, setError] = useState('');
   const url = new URL(location, window.location.origin);
-  const page = url.pathname.replace(/\/$/, '') || '/quest';
+  const page = url.pathname.replace(/\/$/, '') || '/';
   const requestedProject = url.searchParams.get('project') ?? defaultProjectId;
   const activeProject = projects?.find((project) => project.id === requestedProject);
-  const onAdmin = page === '/admin';
+  const onAdmin = page === '/admin' || page === '/';
 
   useEffect(() => {
     const pop = () => setLocation(currentUrl());
@@ -102,14 +104,14 @@ function App() {
           <span className="brand-mark"><Icon name="compass" size={25} /></span><span>Spec<span className="brand-word">Quest</span></span>
         </a>
         <nav className="tabs" aria-label="メインメニュー">
-          {links.map(({ href, label, icon }) => <a href={projectPath(href, requestedProject)} key={href} className={page === href ? 'active' : ''}
+          {!onAdmin && links.map(({ href, label, icon }) => <a href={projectPath(href, requestedProject)} key={href} className={page === href ? 'active' : ''}
             aria-current={page === href ? 'page' : undefined} onClick={(event) => navigate(event, href)}>
             <Icon name={icon} size={19} /><span>{label}</span>
           </a>)}
         </nav>
-        {projects && <label className="project-switch">
+        {!onAdmin && projects && <label className="project-switch">
           <span>プロジェクト</span>
-          <select value={activeProject?.id ?? ''} onChange={(event) => visit(projectPath(page, event.target.value))}>
+          <select value={activeProject?.id ?? ''} onChange={(event) => visit(projectPath('/sources', event.target.value))}>
             {!activeProject && <option value="" disabled>選択してください</option>}
             {projects.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
           </select>
@@ -119,12 +121,13 @@ function App() {
     <main className="wrap" id="main">
       <ErrorNotice message={error} />
       {!projects ? !error && <CircularProgress size={24} aria-label="プロジェクトを読み込み中" />
-        : onAdmin ? <Projects projects={projects} activeId={requestedProject}
-          onOpen={(id) => visit(projectPath('/repositories', id))} onSave={saveProject} />
+        : onAdmin ? <Projects projects={projects}
+          onOpen={(id) => visit(projectPath('/sources', id))} onSave={saveProject} />
         : !activeProject ? <Alert severity="warning">プロジェクトが見つかりません。上のメニューから選択してください。</Alert>
+        : page === '/sources' ? <Sources key={activeProject.id} project={activeProject} go={go} analysisId={url.searchParams.get('analysis')} />
         : page === '/repositories' ? <Repositories key={activeProject.id} projectId={activeProject.id}
           repoId={url.searchParams.get('repo')} analysisId={url.searchParams.get('analysis')} go={go} />
-        : page === '/discoveries' ? <Discoveries key={activeProject.id} go={go} />
+        : page === '/discoveries' ? <Discoveries itemId={url.searchParams.get('item')} key={activeProject.id} go={go} />
         : <Quest key={activeProject.id} sid={url.searchParams.get('session')} go={go} initial={url.pathname === '/'} />}
     </main>
   </>;

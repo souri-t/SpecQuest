@@ -1,0 +1,304 @@
+import { useEffect, useRef, useState } from 'react';
+import { Button, Checkbox, CircularProgress, TextField, MenuItem, Dialog, DialogTitle, DialogContent, DialogActions, Alert } from '@mui/material';
+import { angles, levels, defaultOptions } from '../shared/contracts';
+import type { CachePreview, AnalysisJob, Navigate, Project, ProjectSource, Branch, SourceSet, SourceChoice, FileVersion } from '../shared/contracts';
+import { AnalysisRegistrationPanel, RepositoryDialog } from './Repositories';
+import { api, dateLabel, ErrorNotice, errorMessage, Heading, Icon, Tone } from './ui';
+
+type Library = { sets: SourceSet[]; trash: {id:string; name:string}[]; branches: Record<string,Branch[]> };
+type History = AnalysisJob & { title: string; count: number; createdAt: string };
+
+export function Sources({ project, go, analysisId }: { project: Project; go: Navigate; analysisId: string | null }) {
+  const [sources, setSources] = useState<ProjectSource[] | null>(null);
+  const [history, setHistory] = useState<History[]>([]);
+  const [disabled, setDisabled] = useState<string[]>([]);
+  const [library, setLibrary] = useState<Library>({ sets:[], trash:[], branches:{} });
+  const [refs, setRefs] = useState<Record<string,SourceChoice>>({});
+  const [preset, setPreset] = useState('');
+  const [warning, setWarning] = useState('');
+  const [file, setFile] = useState<{source:ProjectSource; text:string; versions:FileVersion[]} | null>(null);
+  const replace = useRef<ProjectSource | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [options,setOptions] = useState(defaultOptions);
+  const [title, setTitle] = useState('');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [revision, reload] = useState(0);
+  const picker = useRef<HTMLInputElement>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  useEffect(() => {
+    let current = true;
+    if (!analysisId) {
+      Promise.all([api<ProjectSource[]>('/sources'), api<History[]>('/project-analyses'), api<Library>('/source-library')])
+        .then(([list, jobs, data]) => { if (current) { setSources(list); setHistory(jobs); setLibrary(data); } })
+        .catch(e => current && setError(errorMessage(e)));
+    }
+    return () => { current = false; };
+  }, [revision, analysisId]);
+
+  async function upload(files: File[]) {
+    const failures: string[] = [];
+    const replacement = replace.current;
+    replace.current = null;
+    for (const [index, file] of files.entries()) {
+      if (!alive.current) break;
+      setBusy('読み込み中 ' + (index + 1) + ' / ' + files.length);
+      try {
+        const same = sources?.find(s => s.kind === 'file' && s.name === file.name);
+        const target = replacement ?? (same && confirm(file.name + ' を差し替えますか？ キャンセルすると別資料として追加します。') ? same : null);
+        const query = new URLSearchParams({name:file.name});
+        if (target) { query.set('replace',target.id); query.set('version',target.version); }
+        await api('/uploads?' + query, 'POST', file, project.id);
+      } catch (e) { failures.push(file.name + ' ・ ' + errorMessage(e)); }
+    }
+    setError(failures.join('　'));
+    setBusy('');
+    reload(n => n + 1);
+  }
+
+  const rowsWithRefs = (sources ?? []).map(s => {
+    const ref = refs[s.id];
+    if (!ref || s.kind !== 'git') return s;
+    const head = library.branches[s.id]?.find(b => b.name === ref.branch);
+    return {...s,branch:ref.branch,pin:ref.pin,version:head ? ref.pin || head.commit : ''};
+  });
+  const selected = rowsWithRefs.filter(s => !disabled.includes(s.id));
+  const inputs = selected.map(({ id, version, branch, pin }) => ({ id, version, branch, pin }));
+  const previewKey = !analysisId && inputs.length && inputs.every(i => i.version) ? JSON.stringify(inputs) : '';
+  const currentSet = library.sets.find(s => s.id === preset);
+  function applySet(id:string) {
+    setPreset(id);
+    const saved = library.sets.find(s => s.id === id);
+    setDisabled(saved ? rowsWithRefs.filter(s => !saved.choices.some(c => c.id === s.id)).map(s => s.id) : []);
+    setRefs(Object.fromEntries((saved?.choices ?? []).map(c => [c.id,c])));
+    setWarning(saved?.choices.some(c => !sources?.some(s => c.id === s.id)) ? 'ゴミ箱にある情報源は選択されていません。必要なら復元してセットを選び直してください。' : '');
+  }
+  async function perform(work:()=>Promise<void>) {
+    setError(''); setBusy('更新中…');
+    try { await work(); reload(n=>n+1); }
+    catch(e) { setError(errorMessage(e)); }
+    finally { setBusy(''); }
+  }
+  function saveSet(action:'new'|'update'|'delete') {
+    const remove = action === 'delete';
+    if (remove && !confirm('セットを削除しますか？ 情報源は残ります。')) return;
+    const name = remove ? '' : prompt('情報源セット名',action === 'update' ? currentSet?.name : '');
+    if (!remove && !name?.trim()) return;
+    void perform(async () => {
+      const result = await api<{id:string}>('/source-sets','POST',{id:action === 'new' ? undefined : preset,name,remove,
+        choices:selected.map(({id,branch,pin}) => ({id,branch,pin}))});
+      setPreset(remove ? '' : result.id);
+      setWarning('');
+    });
+  }
+  function change(id:string, action:string, data:object={}) {
+    if (action === 'trash' && !confirm('情報源をゴミ箱へ移動しますか？ 過去のQuestと元の資料は残ります。')) return;
+    void perform(async () => {
+      await api('/sources/'+id,'PATCH',{action,...data});
+      setFile(null); setPreset('');
+    });
+  }
+  function pick(source?:ProjectSource) {
+    replace.current = source ?? null;
+    if (picker.current) { picker.current.multiple = !source; picker.current.click(); }
+  }
+  async function inspect(source:ProjectSource) {
+    setError('');
+    try {
+      const data = await api<{versions:FileVersion[];text:string}>('/sources/'+source.id+'/file');
+      setFile({...data,source});
+    } catch(e) { setError(errorMessage(e)); }
+  }
+  const showJob = (id: string | null) => go('/sources' + (id ? '?analysis=' + id : ''));
+  async function generate() {
+    setBusy('資料を準備中…');
+    setError('');
+    try {
+      const job = await api<AnalysisJob>('/project-analyses', 'POST', { inputs, title, options, confirmed: true });
+      if (alive.current) {
+        applySet('');
+        setTitle('');
+        setOptions(old=>({...old,refresh:false}));
+        showJob(job.id);
+      }
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(''); }
+  }
+
+  if (analysisId) return <div className="workspace-stack">
+    <div><Button onClick={() => showJob(null)}>← {project.name} の情報源に戻る</Button></div>
+    <AnalysisRegistrationPanel key={analysisId} id={analysisId} repoId={null} go={go}
+      onBack={() => showJob(null)} onRetry={showJob} />
+  </div>;
+
+  return <>
+    <Heading title={project.name} purpose="情報源を選んでQuestを作成">
+      <div className="button-row">
+        <Button variant="outlined" disabled={!!busy} startIcon={<Icon name="git" />} onClick={() => setAdding(true)}>リポジトリを追加</Button>
+        <Button variant="outlined" disabled={!!busy} startIcon={<Icon name="plus" />} onClick={() => pick()}>ファイルを追加</Button>
+        <input hidden type="file" ref={picker} onChange={e => {
+          const files = Array.from(e.target.files ?? []);
+          e.target.value = '';
+          if (files.length) void upload(files);
+        }} />
+      </div>
+    </Heading>
+    <ErrorNotice message={error} />
+    <div className="source-layout">
+      <section className="panel workspace-panel">
+        <div className="preset-controls">
+          <TextField select label="情報源セット" value={currentSet?.id ?? ''} disabled={!!busy}
+            slotProps={{select:{ displayEmpty:true },inputLabel:{shrink:true}}} onChange={e => applySet(e.target.value)}>
+            <MenuItem value="">個別選択（初期値は全件）</MenuItem>
+            {library.sets.map(set => <MenuItem key={set.id} value={set.id}>{set.name}</MenuItem>)}
+          </TextField>
+          <div className="button-row">
+            <Button size="small" disabled={!!busy || !selected.length} onClick={()=>saveSet('new')}>{currentSet ? '別名で保存' : '選択を保存'}</Button>
+            {currentSet && <><Button size="small" disabled={!!busy || !selected.length} onClick={()=>saveSet('update')}>上書き</Button>
+              <Button size="small" disabled={!!busy} onClick={()=>saveSet('delete')}>セット削除</Button></>}
+          </div>
+        </div>
+        {warning && <Alert severity="warning">{warning}</Alert>}
+        <div className="workspace-heading"><h2>情報源 {sources?.length ?? 0}件</h2>
+          <div className="button-row">
+            <Button size="small" disabled={!!busy || !disabled.length} onClick={() => applySet('')}>すべて選択</Button>
+            <Button size="small" disabled={!!busy || !selected.length} onClick={() => setDisabled(sources?.map(s => s.id) ?? [])}>すべて解除</Button>
+          </div>
+        </div>
+        {!sources && !error && <CircularProgress size={22} />}
+        {sources?.length === 0 && <div className="empty-state">
+          <span className="tile-icon"><Icon name="layers" /></span>
+          <h3>最初の情報源を追加しましょう</h3>
+          <p>ファイルだけでも始められます。後からGitリポジトリも追加できます。</p>
+        </div>}
+        {(['git', 'file'] as const).map(kind => {
+          const rows = rowsWithRefs.filter(s => s.kind === kind);
+          if (!rows?.length) return null;
+          return <div key={kind} className="input-group">
+            <h3>{kind === 'git' ? 'Gitリポジトリ' : 'ファイル'} · {rows.length}</h3>
+            {rows.map(s => <div key={s.id} className="input-row">
+              <label>
+                <Checkbox disabled={!!busy} checked={!disabled.includes(s.id)}
+                  onChange={(_, checked) => setDisabled(prev => checked ? prev.filter(id => id !== s.id) : [...prev, s.id])} />
+                <span><strong>{s.name}</strong>
+                  <small>{s.pin && '固定 · '}{s.branch ? s.branch + ' · ' : '版 '}{s.version.slice(0, 10) || 'Gitを更新してください'}</small></span>
+              </label>
+              <div className="input-tools">
+                {kind === 'git' ? <>
+                  <TextField select label="ブランチ" value={s.branch ?? ''} disabled={!!busy || disabled.includes(s.id)}
+                    error={!s.version} onChange={e => setRefs({...refs,[s.id]:{id:s.id,branch:e.target.value}})}>
+                    {!s.version && <MenuItem value={s.branch} disabled>再選択してください</MenuItem>}
+                    {library.branches[s.id]?.map(b => <MenuItem key={b.name} value={b.name}>{b.name}</MenuItem>)}
+                  </TextField>
+                  <Button size="small" disabled={!!busy || disabled.includes(s.id)} onClick={()=>{
+                    const pin = prompt('取得済みコミットの完全なSHA（空欄でブランチ先頭）',s.pin ?? '');
+                    if(pin !== null) setRefs({...refs,[s.id]:{id:s.id,branch:s.branch,pin:pin.trim().toLowerCase() || undefined}});
+                  }}>{s.pin ? '固定中' : 'SHA指定'}</Button>
+                  <Button size="small" disabled={!!busy} onClick={() => go('/repositories?repo=' + s.id)}>Git管理</Button>
+                </> : <>
+                  <Button size="small" disabled={!!busy} onClick={()=>void inspect(s)}>内容・履歴</Button>
+                  <Button size="small" disabled={!!busy} onClick={()=>pick(s)}>差し替え</Button>
+                </>}
+                <Button size="small" color="error" disabled={!!busy} onClick={()=>change(s.id,'trash')}>削除</Button>
+              </div>
+            </div>)}
+          </div>;
+        })}
+        {!!library.trash.length && <details className="omitted"><summary>ゴミ箱（{library.trash.length}件）</summary>
+          {library.trash.map(s=><div key={s.id}>{s.name} <Button disabled={!!busy} onClick={()=>change(s.id,'restore')}>復元</Button></div>)}
+        </details>}
+        <p className="source-hint">PDF・Word（.docx）・Excel（.xlsx）・Markdown・UTF-8テキストなど。各8 MiBまで複数選択できます。追加時はローカルで読み取ります。</p>
+      </section>
+      <aside className="workspace-stack">
+        <section className="panel workspace-panel generation">
+          <h2>新しいQuest</h2>
+          <TextField label="Quest名（任意）" value={title} disabled={!!busy} placeholder={project.name + ' の仕様'}
+            onChange={e => setTitle(e.target.value)} slotProps={{ htmlInput: { maxLength: 100 } }} />
+          <div className="revision-fields">
+            <TextField label="出題数（1〜20）" type="number" disabled={!!busy} value={options.count || ''}
+              slotProps={{htmlInput:{min:1,max:20}}} onChange={e=>setOptions({...options,count:Number(e.target.value)})}/>
+            <TextField label="難易度" select disabled={!!busy} value={options.level}
+              onChange={e=>setOptions({...options,level:e.target.value as typeof options.level})}>
+              {levels.map(level=><MenuItem key={level} value={level}>{level}</MenuItem>)}
+            </TextField>
+          </div>
+          <div><strong>出題観点</strong><p className="muted">未選択ならおまかせ</p>
+            <div className="angle-list">{angles.map(a=><label key={a}><Checkbox size="small" disabled={!!busy} checked={options.angles.includes(a)}
+              onChange={(_,v)=>setOptions({...options,angles:v ? [...options.angles,a] : options.angles.filter(x=>x!==a)})}/>{a}</label>)}</div>
+          </div>
+          <TextField label="追加指示（任意）" multiline maxRows={4} value={options.note} disabled={!!busy}
+            slotProps={{htmlInput:{maxLength:600}}} onChange={e=>setOptions({...options,note:e.target.value})}/>
+          <label className="muted"><Checkbox disabled={!!busy} checked={options.refresh} onChange={(_,v)=>setOptions({...options,refresh:v})}/>キャッシュを使わず再解析</label>
+          <strong>選択中 {selected.length} / {sources?.length ?? 0}件</strong>
+          {previewKey && <CacheEstimate key={previewKey} selection={previewKey} refresh={options.refresh} />}
+          <p className="muted">生成時に選択した資料や解析結果をCodexに送ります。全件再利用でも出題と検証は行います。</p>
+          <Button variant="contained" disabled={!!busy || !Number.isInteger(options.count) || options.count < 1 || options.count > 20 || !selected.length || selected.some(s => !s.version)}
+            onClick={generate}>{busy || 'Questを生成する'}</Button>
+          <Button onClick={() => go('/quest')}>Quest一覧を見る</Button>
+        </section>
+        {history.length > 0 && <section className="panel workspace-panel">
+          <h2>生成履歴・仕様チェック</h2>
+          {history.map(h => <button key={h.id} className="input-history" onClick={() => showJob(h.id)}>
+            <span>{h.title}<small>{dateLabel(h.createdAt)} · 情報源 {h.count}件</small></span>
+            <Tone tone={h.state === 'failed' ? 'amber' : 'blue'}>{{ failed: '失敗', running: '解析中', succeeded: '完了' }[h.state]}</Tone>
+          </button>)}
+        </section>}
+      </aside>
+    </div>
+    {file && <Dialog open fullWidth maxWidth="md" onClose={()=>setFile(null)}>
+      <DialogTitle>{file.source.name}</DialogTitle>
+      <DialogContent dividers>
+        <ErrorNotice message={error} /><h3>過去の版</h3>
+        {!file.versions.length && <p>過去の版はありません。</p>}
+        {file.versions.map(v=><div key={v.version+v.name}>{v.name} · {v.version.slice(0,10)} · {dateLabel(v.saved)}
+          <Button disabled={!!busy} onClick={()=>{if(confirm('この版に戻しますか？')) change(file.source.id,'revert',{...v,digest:v.version,version:file.source.version});}}>この版に戻す</Button></div>)}
+        <h3>抽出した本文</h3><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{file.text}</pre>
+      </DialogContent>
+      <DialogActions><Button disabled={!!busy} onClick={()=>{
+        const name=prompt('ファイル名',file.source.name);
+        if(name) change(file.source.id,'rename',{name,version:file.source.version});
+      }}>名前を変更</Button><Button onClick={()=>setFile(null)}>閉じる</Button></DialogActions>
+    </Dialog>}
+    {adding && <RepositoryDialog repo={null} onClose={() => setAdding(false)} onSave={() => {
+      setAdding(false); setError(''); reload(n => n + 1);
+    }} />}
+  </>;
+}
+
+function CacheEstimate({ selection, refresh }: { selection: string; refresh: boolean }) {
+  const [counts, setCounts] = useState<CachePreview>();
+  const [error, setError] = useState('');
+  const [revision, retry] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setError('');
+    setCounts(undefined);
+    const timer = window.setTimeout(() => {
+      api<CachePreview>('/project-analyses/preview', 'POST', { inputs: JSON.parse(selection) })
+        .then(value => { if (current) setCounts(value); })
+        .catch(e => { if (current) setError(errorMessage(e)); });
+    }, 350);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [selection, revision]);
+
+  const reused = refresh ? 0 : counts?.reused ?? 0;
+  const total = counts ? counts.reused + counts.analyzed : 0;
+  const missing = counts && refresh ? counts.files : counts?.missing ?? 0;
+  return <section className="cache-estimate" aria-live="polite">
+    <div><strong>解析前の見積もり</strong>
+      {(counts || error) && <Button size="small" onClick={() => retry(n => n + 1)}>再確認</Button>}</div>
+    {error ? <p>{error}</p> : !counts ? <p>キャッシュを確認中…</p> : <>
+      <div className="cache-numbers">
+        <span>再利用予定<b>{reused}件</b></span>
+        <span>解析が必要<b>{total - reused}件</b></span>
+      </div>
+      <p>資料を分割した解析単位で集計。対象{counts.files}ファイルのうち、{missing}ファイルに解析が必要です。</p>
+      {refresh && <p>再解析を指定中です。再利用可能な{counts.reused}件も解析します。</p>}
+      {counts.unreadable > 0 && <p>読み取れない資料{counts.unreadable}件は対象外です。</p>}
+    </>}
+  </section>;
+}

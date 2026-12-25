@@ -41,18 +41,18 @@ export const causeLabels = {
 } satisfies Record<ResolutionCause, string>;
 export const findingLabels: Record<FindingKind, string> = { Documented: '文書上の仕様', Implemented: '実装上の挙動', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足' };
 export const findingTypeLabels: Record<DiscoveryFeedbackType, string> = {
-  RecognitionMismatch: '認識差異', Discomfort: '違和感', IncorrectAnswer: '不正解',
+  RecognitionMismatch: '認識差異', Discomfort: '違和感', IncorrectAnswer: '不正解', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足',
 };
 export const kindLabels: Record<SourceKind, string> = { document: '文書', code: 'コード', config: '設定' };
 export const letters = ['A', 'B', 'C', 'D'];
 
-export async function api<T>(path: string, method: 'GET' | 'POST' | 'PUT' | 'PATCH' = 'GET', body?: object): Promise<T> {
+export async function api<T>(path: string, method: 'GET' | 'POST' | 'PUT' | 'PATCH' = 'GET', body?: object, scope?: string): Promise<T> {
   const url = new URL('/api' + path, window.location.origin);
-  const project = new URLSearchParams(window.location.search).get('project');
+  const project = scope ?? new URLSearchParams(window.location.search).get('project');
   if (project && !url.pathname.startsWith('/api/projects')) url.searchParams.set('project', project);
   const response = await fetch(url, {
     method,
-    ...(method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+    ...(body instanceof File ? { headers: { 'Content-Type': 'application/octet-stream' }, body } : method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || '処理を完了できませんでした。');
@@ -81,12 +81,15 @@ export function Tone({ children, tone = 'blue' }: { children: ReactNode; tone?: 
 export function Evidence({ evidence, commit }: { evidence: EvidenceRef[]; commit?: string | null }) {
   return <div className="evidence-list">
     {evidence.map((ref, i) => <figure className="evidence" key={ref.path + ':' + ref.start + ':' + i}>
-      <figcaption><Icon name="source" size={16} /><span>{ref.path}</span>
+      <figcaption><Icon name="source" size={16} /><span>{kindLabels[ref.kind]}</span>
+        {ref.input && <span>{ref.input.kind === 'git' ? ref.input.name : 'ファイル'} · <code>{ref.input.version.slice(0, 10)}</code></span>}
+        {ref.revision && <code>{{ before: '変更前', after: '変更後', context: '共通' }[ref.revision.side]} · {ref.revision.commit.slice(0, 10)}</code>}
+        <span>{ref.path}</span>
         <span className="location">{ref.unit === 'page' ? 'ページ' : '行'} {ref.start}{ref.end !== ref.start ? '–' + ref.end : ''}</span>
       </figcaption>
       <blockquote>{ref.quote}</blockquote>
     </figure>)}
-    {commit && <div className="source-commit">コミット <code>{commit}</code></div>}
+    {commit && <div className="source-commit">{evidence.some(ref => ref.revision) ? '比較先' : 'コミット'} <code>{commit}</code></div>}
   </div>;
 }
 

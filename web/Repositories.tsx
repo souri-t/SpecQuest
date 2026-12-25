@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
   MenuItem, TextField } from '@mui/material';
-import { api, dateLabel, ErrorNotice, errorMessage, Heading, Icon, Tone } from './ui';
+import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, Tone } from './ui';
 import { RepositoryIssueSettings } from './Issues';
 import { SourceExclusionsDialog } from './SourceExclusions';
 import { analysisModels, defaultAnalysisSettings, reasoningLabels } from '../shared/contracts';
 import type {
-  AnalysisJob, AnalysisRegistration, AnalysisSettings, AnalysisSummary, Branch, Branches, CommitEntry, Navigate,
+  Analysis, AnalysisJob, AnalysisRegistration, AnalysisSettings, AnalysisSummary, Branch, Branches, CommitEntry, Navigate,
   ReasoningEffort, Repository, RepositoryAnalysisScope, SessionReference,
 } from '../shared/contracts';
 
@@ -36,6 +36,7 @@ export function Repositories({ projectId, repoId, analysisId, go }: {
   };
 
   return <>
+    <Button size="small" onClick={() => go('/sources')}>← 情報源に戻る</Button>
     <Heading title="リポジトリ" purpose="仕様書と実装を解析してクイズを作る">
       <Button variant="contained" startIcon={<Icon name="plus" />} onClick={() => setDialog('register')}>リポジトリを登録</Button>
     </Heading>
@@ -68,7 +69,7 @@ export function Repositories({ projectId, repoId, analysisId, go }: {
   </>;
 }
 
-function RepositoryDialog({ repo, onClose, onSave }: {
+export function RepositoryDialog({ repo, onClose, onSave }: {
   repo: Repository | null; onClose: () => void; onSave: (repo: Repository) => void;
 }) {
   const [url, setUrl] = useState(repo?.url ?? '');
@@ -119,15 +120,20 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
   const [branch, setBranch] = useState('');
   const [history, setHistory] = useState<CommitEntry[]>([]);
   const [commit, setCommit] = useState('');
+  const [baseCommit, setBaseCommit] = useState('');
   const [commitInput, setCommitInput] = useState('');
-  const [scopeForCommit, setScope] = useState<{ commit: string; scope: RepositoryAnalysisScope } | null>(null);
-  const scope = scopeForCommit?.commit === commit ? scopeForCommit.scope : null;
+  const [scopeForCommit, setScope] = useState<{ commit: string; baseCommit: string; scope: RepositoryAnalysisScope } | null>(null);
+  const scope = scopeForCommit?.commit === commit && scopeForCommit.baseCommit === baseCommit ? scopeForCommit.scope : null;
   const [analyses, setAnalyses] = useState<AnalysisSummary[] | null>(null);
   const [error, setError] = useState('');
   const [issueSettings, setIssueSettings] = useState(false);
   const [showExclusions, setShowExclusions] = useState(false);
   const [exclusionsRevision, setExclusionsRevision] = useState(0);
   const base = '/repositories/' + repo.id;
+  const comparisons = new Map(branches.map(b => [b.commit, b.name]));
+  for (const entry of history) {
+    if (!comparisons.has(entry.commit)) comparisons.set(entry.commit, entry.subject);
+  }
   const head = branches.find((item) => item.name === branch)?.commit;
 
   useEffect(() => {
@@ -151,12 +157,12 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
     setScope(null);
     if (commit) {
       setError('');
-      api<RepositoryAnalysisScope>(base + '/analysis-scope?commit=' + commit)
-        .then((value) => { if (alive) setScope({ commit, scope: value }); })
+      api<RepositoryAnalysisScope>(base + '/analysis-scope?commit=' + commit + (baseCommit ? '&baseCommit=' + baseCommit : ''))
+        .then((value) => { if (alive) setScope({ commit, baseCommit, scope: value }); })
         .catch((problem: unknown) => alive && setError(errorMessage(problem)));
     }
     return () => { alive = false; };
-  }, [base, commit, exclusionsRevision]);
+  }, [base, commit, baseCommit, exclusionsRevision]);
   useEffect(() => {
     let alive = true;
     if (!analysisId) api<AnalysisSummary[]>(base + '/analyses').then((items) => alive && setAnalyses(items))
@@ -179,13 +185,21 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
             setBranch(event.target.value);
             setCommit(branches.find((item) => item.name === event.target.value)?.commit ?? '');
           }}>{branches.map((item) => <MenuItem key={item.name} value={item.name}>{item.name}</MenuItem>)}</TextField>
-          <TextField select label="コミット" value={commit} disabled={!history.length} onChange={(event) => setCommit(event.target.value)}>
+          <TextField select label={baseCommit ? "比較先コミット" : "コミット"} value={commit} disabled={!history.length} onChange={(event) => setCommit(event.target.value)}>
             {head && !history.some((item) => item.commit === head) && <MenuItem value={head}>{head.slice(0, 10)} · 最新</MenuItem>}
             {commit && commit !== head && !history.some((item) => item.commit === commit) &&
               <MenuItem value={commit}>{commit.slice(0, 10)} · SHA指定</MenuItem>}
             {history.map((item) => <MenuItem key={item.commit} value={item.commit}>{item.commit.slice(0, 10)} · {item.subject}</MenuItem>)}
           </TextField>
         </div>
+        <TextField select label="比較元（差分Quest）" value={baseCommit} sx={{ mt: 2 }}
+          onChange={event => setBaseCommit(event.target.value)} slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }}>
+          <MenuItem value="">比較しない · 通常のQuest</MenuItem>
+          {Array.from(comparisons).map(([sha, label]) =>
+              <MenuItem key={sha} value={sha} disabled={sha === commit}>{sha.slice(0, 10)} · {label}</MenuItem>)}
+          {baseCommit && !comparisons.has(baseCommit) &&
+            <MenuItem value={baseCommit}>{baseCommit.slice(0, 10)} · SHA指定</MenuItem>}
+        </TextField>
         <details className="omitted">
           <summary>コミットSHAを指定する</summary>
           <form className="approve-row" onSubmit={(event) => { event.preventDefault(); setCommit(commitInput.trim().toLowerCase()); }}>
@@ -194,6 +208,8 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
             <Button type="submit" variant="outlined" disabled={!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitInput.trim())}>
               このコミットを表示
             </Button>
+            <Button type="button" disabled={!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitInput.trim())}
+              onClick={() => setBaseCommit(commitInput.trim().toLowerCase())}>比較元に指定</Button>
           </form>
         </details></>}
     </section>
@@ -201,12 +217,12 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
     {analysisId ? <AnalysisRegistrationPanel key={analysisId} id={analysisId} repoId={repo.id} go={go}
       onBack={() => selectAnalysis(null)} onRetry={selectAnalysis} /> : <>
       {commit && !scope && !error && <CircularProgress size={24} aria-label="解析対象を確認中" />}
-      {scope && <RepositoryAnalysisStart key={commit} scope={scope} commit={commit} base={base}
+      {scope && <RepositoryAnalysisStart key={commit + baseCommit} baseCommit={baseCommit} scope={scope} commit={commit} base={base}
         selectAnalysis={selectAnalysis} onExclusions={() => setShowExclusions(true)} />}
       {analyses && analyses.length > 0 && <section className="panel workspace-panel analysis-history">
-        <h2>解析履歴</h2>
+        <h2>解析履歴・仕様チェック</h2>
         {analyses.map((item) => <button key={item.id} type="button" className="history-row" onClick={() => selectAnalysis(item.id)}>
-          <span>{dateLabel(item.createdAt)}</span><code>{item.commit.slice(0, 10)}</code>
+          <span>{dateLabel(item.createdAt)}{!!item.checkCount && <Tone tone="amber">要確認 {item.checkCount}件</Tone>}</span><code>{item.baseCommit && '差分 ' + item.baseCommit.slice(0, 8) + ' → '}{item.commit.slice(0, 10)}</code>
           <Tone tone={item.state === 'failed' ? 'amber' : 'blue'}>{item.setId ? '登録済み' : { failed: '失敗', running: '解析中', succeeded: '解析完了' }[item.state]}</Tone>
           <Icon name="chevron" size={17} />
         </button>)}
@@ -221,8 +237,8 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
   </div>;
 }
 
-function RepositoryAnalysisStart({ scope, commit, base, selectAnalysis, onExclusions }: {
-  scope: RepositoryAnalysisScope; commit: string; base: string; selectAnalysis: SelectAnalysis; onExclusions: () => void;
+function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalysis, onExclusions }: {
+  baseCommit: string; scope: RepositoryAnalysisScope; commit: string; base: string; selectAnalysis: SelectAnalysis; onExclusions: () => void;
 }) {
   const [settings, setSettings] = useState(defaultAnalysisSettings);
   const [busy, setBusy] = useState(false);
@@ -232,19 +248,26 @@ function RepositoryAnalysisStart({ scope, commit, base, selectAnalysis, onExclus
     setBusy(true);
     setError('');
     try {
-      const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, confirmed: true, settings });
+      const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, baseCommit: baseCommit || undefined, confirmed: true, settings });
       selectAnalysis(value.id);
     } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
   }
 
+  const changes = scope.included.filter(file => file.change);
+  const canAnalyze = baseCommit ? changes.length : scope.included.length;
+  const labels = { added: '追加', modified: '変更', deleted: '削除' };
   return <section className="panel workspace-panel repository-analysis-start">
-    <h2>仕様解析</h2>
-    <p>{scope.included.length ? `テストコードを除いた資料 ${scope.included.length} 件をCodexに送信し、検証を通ったクイズを登録します。`
+    <h2>{baseCommit ? '差分Quest' : '仕様解析'}</h2>
+    {baseCommit && <><p><code>{baseCommit.slice(0, 10)} → {commit.slice(0, 10)}</code></p>
+      <div className="button-row">{(['added', 'modified', 'deleted'] as const).map(kind =>
+        <Tone key={kind}>{labels[kind]} {changes.filter(f => f.change === kind).length}ファイル</Tone>)}</div></>}
+    <p>{baseCommit ? changes.length ? `変更前後の資料と共通の資料 ${scope.included.length - changes.length} 件をCodexに送り、外部仕様の変更を出題します。`
+      : '対象ファイルに差分がありません。別の比較元を選んでください。' : scope.included.length ? `テストコードを除いた資料 ${scope.included.length} 件をCodexに送信し、検証を通ったクイズを登録します。`
       : 'このコミットに解析対象の資料はありません。'}</p>
     <div className="button-row">
-      <Button variant="contained" onClick={analyze} disabled={busy || !scope.included.length}>
-        {busy ? '解析資料を読み取り中…' : '仕様を解析してクイズを作る'}
+      <Button variant="contained" onClick={analyze} disabled={busy || !canAnalyze}>
+        {busy ? '解析資料を読み取り中…' : baseCommit ? '差分Questを作る' : '仕様を解析してクイズを作る'}
       </Button>
     </div>
     <ErrorNotice message={error} />
@@ -269,15 +292,15 @@ function RepositoryAnalysisStart({ scope, commit, base, selectAnalysis, onExclus
     <details className="omitted">
       <summary>対象ファイルの内訳（テスト {scope.testFiles} 件を除外）</summary>
       <div className="repository-analysis-file-list">
-        {scope.included.map(({ path }) => <p key={path}><code>{path}</code></p>)}
+        {[...changes, ...scope.included.filter(f => !f.change)].map(({ path, change }) => <p key={path}>{change ? labels[change] + ' · ' : baseCommit ? '共通 · ' : ''}<code>{path}</code></p>)}
         {scope.omitted.map(({ path, reason }) => <p key={path}><code>{path}</code> · {reason}</p>)}
       </div>
     </details>
   </section>;
 }
 
-function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
-  id: string; repoId: string; go: Navigate; onBack: () => void; onRetry: SelectAnalysis;
+export function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
+  id: string; repoId: string | null; go: Navigate; onBack: () => void; onRetry: SelectAnalysis;
 }) {
   const [analysis, setAnalysis] = useState<AnalysisRegistration | null>(null);
   const [error, setError] = useState('');
@@ -339,12 +362,64 @@ function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
     </div>
     <ErrorNotice message={error} />
   </section>;
-  return <section className="panel workspace-panel">
+  return <><section className="panel workspace-panel">
     <div className="workspace-heading">
       <h2>クイズの登録結果</h2>
       <Tone>{analysis.registeredCount}件</Tone>
     </div>
+    {!analysis.setId && <p>出題できる問題はありませんでした。仕様チェックの結果もご確認ください。</p>}
     {analysis.setId && <Button variant="contained" onClick={startQuest} disabled={busy}>Questを始める</Button>}
+    <ErrorNotice message={error} />
+  </section><SpecificationChecks id={id} go={go} /></>;
+}
+
+function SpecificationChecks({ id, go }: { id: string; go: Navigate }) {
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let alive = true;
+    api<Analysis>('/analyses/' + id).then(value => alive && setAnalysis(value))
+      .catch(problem => alive && setError(errorMessage(problem)));
+    return () => { alive = false; };
+  }, [id]);
+
+  async function record(findingId: string) {
+    setBusy(true);
+    try {
+      const item = await api<{ id: string }>('/analyses/' + id + '/checks', 'POST', { findingId });
+      go('/discoveries?item=' + item.id);
+    } catch (problem) { setError(errorMessage(problem)); }
+    finally { setBusy(false); }
+  }
+
+  if (!analysis) return error ? <ErrorNotice message={error} /> : <CircularProgress size={24} />;
+  const coverage = analysis.result?.coverage;
+  const findings = analysis.result?.findings ?? [];
+  const checks = findings.filter(f => f.kind === 'Discrepancy' || f.kind === 'Undetermined');
+  return <section className="panel workspace-panel">
+    <div className="workspace-heading"><div><h2>仕様チェック</h2>
+      <p>{coverage?.title}{coverage?.baseCommit && '差分Quest · ' + coverage.baseCommit.slice(0, 10) + ' → '}{analysis.commit.slice(0, 10)}</p>
+    </div><Tone tone={checks.length ? 'amber' : 'neutral'}>確認候補 {checks.length}件</Tone></div>
+    {coverage?.options && <p className="muted">指定 {coverage.options.count}問 · {coverage.options.level} · {coverage.options.angles.join('、') || '観点おまかせ'}
+      {coverage.options.note && ' · ' + coverage.options.note}</p>}
+    {coverage?.cache && <p className="muted">資料解析（分割単位）　再利用 {coverage.cache.reused}件 / 新規解析 {coverage.cache.analyzed}件</p>}
+    {coverage?.options && (analysis.result?.questions.length ?? 0) < coverage.options.count &&
+      <Alert severity="info">指定数のうち、出題条件と根拠の検証を通った問題のみ登録しました。{analysis.result?.omitted?.questions ?? 0}問が検証で除外されました。</Alert>}
+    {coverage?.inputs && <details className="omitted"><summary>使用した情報源 {coverage.inputs.length}件</summary>
+      {coverage.inputs.map(i => <p key={i.id}>{i.name} · <code>{i.version}</code></p>)}</details>}
+    <p>AIによる確認候補です。引用を比較して、調査したい項目を登録してください。</p>
+    {!!coverage?.unreadable.length && <details className="omitted"><summary>読み取れなかった資料 {coverage.unreadable.length}件</summary>
+      {coverage.unreadable.map(file => <p key={file.path}>{file.path} · {file.reason}</p>)}</details>}
+    {(['Discrepancy', 'Undetermined'] as const).map(kind => {
+      const group = checks.filter(f => f.kind === kind);
+      return <div className="check-group" key={kind}><h3>{findingLabels[kind]} · {group.length}件</h3>
+        {group.map(f => <details key={f.id} className="check-item">
+          <summary>{f.title}</summary><p>{f.detail}</p>
+          <Evidence evidence={f.evidence} commit={analysis.commit} />
+          <Button disabled={busy} variant="outlined" size="small" onClick={() => record(f.id)}>Discovery Logに登録して開く</Button>
+        </details>)}</div>;
+    })}
     <ErrorNotice message={error} />
   </section>;
 }

@@ -79,14 +79,15 @@ export function RepositoryIssueSettings({ repo, onClose }: { repo: Repository; o
 }
 
 function initialDraft(item: Discovery): IssueDraft {
-  const refs = item.question.evidence.map(({ path, unit, start, end }) =>
-    '- ' + path + ' ' + (unit === 'page' ? 'ページ' : '行') + ' ' + start + (end === start ? '' : '–' + end));
+  const refs = item.question.evidence.map(({ path, unit, start, end, revision, input }) =>
+    '- ' + (input ? input.name + ' @ ' + input.version + ' ' : '') + (revision ? revision.commit + ' ' : '') + path + ' ' + (unit === 'page' ? 'ページ' : '行') + ' ' + start + (end === start ? '' : '–' + end));
   return {
     title: ('調査依頼 ' + item.question.prompt.replace(/\s+/g, ' ')).slice(0, 200),
     body: [
       '## 確認したいこと', item.question.prompt, '',
-      '## 記録された認識・コメント', item.recognition || item.question.choices[item.selected], item.detail, item.userEvidence, '',
-      '## 出題時の資料に基づく回答', item.question.choices[item.question.correctIndex], '',
+      ...(item.selected === null ? ['## 仕様チェックの確認候補（未確認）', item.detail, ''] : [
+        '## 記録された認識・コメント', item.recognition || item.question.choices[item.selected], item.detail, item.userEvidence, '',
+        '## 出題時の資料に基づく回答', item.question.choices[item.question.correctIndex], '']),
       '## 根拠', item.origin.commit ? 'コミット `' + item.origin.commit + '`' : '', ...refs, '',
       '## 次に確認すること', '対象バージョンで実際の挙動を確認する。', '',
     ].join('\n').slice(0, 12000),
@@ -102,10 +103,12 @@ export function DiscoveryIssueDialog({ item, onClose, onSettings }: { item: Disc
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [discard, setDiscard] = useState(false);
+  const [target,setTarget] = useState('');
   const path = '/discoveries/' + item.id + '/issue';
+  const statusPath = path + (target ? '?target='+encodeURIComponent(target) : '');
   useEffect(() => {
     let alive = true;
-    api<DiscoveryIssues>(path).then((value) => {
+    api<DiscoveryIssues>(statusPath).then((value) => {
       if (!alive) return;
       setResult(value);
       if (value.link && value.linkedToCurrentConnection) {
@@ -114,7 +117,7 @@ export function DiscoveryIssueDialog({ item, onClose, onSettings }: { item: Disc
       }
     }).catch((problem: unknown) => alive && setError(errorMessage(problem)));
     return () => { alive = false; };
-  }, [path]);
+  }, [statusPath]);
 
   const connection = result?.settings.connection;
   const validNumber = /^\d+$/.test(number) && Number.isSafeInteger(Number(number)) && Number(number) > 0;
@@ -138,24 +141,25 @@ export function DiscoveryIssueDialog({ item, onClose, onSettings }: { item: Disc
 
   async function submit() {
     if (!canPost) return;
+    if (result.targets && !confirm('投稿先 ' + result.repository?.url + '\n本文に他の情報源の内容が含まれていないか確認しましたか？ 投稿を実行します。')) return;
     setBusy('post'); setError(''); setNotice('');
     try {
       showPosted(await api<DiscoveryIssues>(path, 'POST', {
-        ...draft, connectionId: result.connectionId, requestId: crypto.randomUUID(),
+        ...draft, target:result.repository?.id, connectionId: result.connectionId, requestId: crypto.randomUUID(),
         issueNumber: mode === 'comment' ? Number(number) : null, confirmed: true,
       }));
       setDraft({ title: draft.title, body: '' });
       setNotice(mode === 'create' ? 'Issueを作成しました。' : 'Issueにコメントを追加しました。');
     } catch (problem) {
       setError(errorMessage(problem));
-      try { showPosted(await api<DiscoveryIssues>(path)); } catch {}
+      try { showPosted(await api<DiscoveryIssues>(statusPath)); } catch {}
     } finally { setBusy(''); }
   }
 
   async function reconcile() {
     setBusy('check'); setError(''); setNotice('');
     try {
-      const value = await api<DiscoveryIssues>(path + '/reconcile', 'POST', { discard });
+      const value = await api<DiscoveryIssues>(path + '/reconcile', 'POST', { discard, target:result?.repository?.id });
       showPosted(value);
       if (!value.pending && !discard) setDraft({ title: draft.title, body: '' });
       setNotice(value.pending ? '対象のIssueで投稿を確認してください。' : '投稿結果を更新しました。');
@@ -176,6 +180,22 @@ export function DiscoveryIssueDialog({ item, onClose, onSettings }: { item: Disc
       <DialogTitle id="discovery-issue-title">Issueに書き込む</DialogTitle>
       <DialogContent>
         <div className="form-stack dialog-fields">
+          {result?.targets && <>
+            <TextField select label="投稿先リポジトリ" disabled={!!busy || !result.targets.length} value={result.repository?.id ?? ''}
+              onChange={e=>{
+                setResult(null); setTarget(e.target.value); setMode('create'); setNumber(''); setNotice(''); setDiscard(false); setError('');
+              }}>
+              {result.targets.map(r=><MenuItem key={r.id} value={r.id}>{r.url}
+                {item.question.evidence.some(ref=>ref.input?.id === r.id) ? ' · 根拠あり' : ''}{r.id === result.preferred ? ' · 標準' : ''}</MenuItem>)}
+            </TextField>
+            {result.repository && result.preferred !== result.repository.id && <Button disabled={!!busy} onClick={async()=>{
+              const id=result.repository!.id;
+              setBusy('saving');
+              try { await api('/issue-default','PUT',{id}); setResult({...result,preferred:id}); }
+              catch(e){setError(errorMessage(e));} finally {setBusy('');}
+            }}>プロジェクトの標準投稿先にする</Button>}
+            <Alert severity="info">他の資料の名前・引用を含む場合は、投稿前に本文を確認して編集してください。</Alert>
+          </>}
           {result?.link && <div><a href={result.link.url} target="_blank" rel="noreferrer">連携したIssue #{result.link.number}を開く</a></div>}
           {!result && !error && <CircularProgress size={24} aria-label="接続先を読み込み中" />}
           {connection && <div className="breakable">
@@ -183,7 +203,7 @@ export function DiscoveryIssueDialog({ item, onClose, onSettings }: { item: Disc
             <p className="muted compact">{connection.apiBase}</p>
           </div>}
           {result && !result.settings.tokenAvailable && <Alert severity="info">
-            {result.repository ? '投稿にはリポジトリのIssue連携設定とサーバーの投稿用キーが必要です。' : 'この発見事項はサンプルです。下書きはコピーできます。'}
+            {result.repository ? '投稿にはリポジトリのIssue連携設定とサーバーの投稿用キーが必要です。' : '投稿先が指定されていません。下書きはコピーできます。'}
             {result.repository && <Button type="button" size="small" onClick={() => onSettings(result.repository!.id)} disabled={Boolean(busy)}>連携設定へ</Button>}
           </Alert>}
           {result?.pending && <Alert severity="warning">

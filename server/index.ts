@@ -4,10 +4,12 @@ import { mkdirSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readOptions } from './quest-options.js';
+import { collectInputs, projectSources, saveFile } from './project-sources.js';
 import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
-import { generate, generateIssueDraft, readAnalysisSettings } from './analysis.js';
-import { generateRepositoryAnalysis } from './repository-analysis.js';
+import { codexJson, generate, generateIssueDraft, readAnalysisSettings } from './analysis.js';
+import { generateRepositoryAnalysis, previewCache } from './repository-analysis.js';
 import { Issues } from './issues.js';
 import {
   normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources, readSourceExclusions, requireIncludedSources,
@@ -20,7 +22,7 @@ import { readDiagram, renderPlantUml } from './diagram.js';
 interface AppOptions {
   dataDir: string;
   generateAnalysis?: (sources: SelectedSource[], settings: AnalysisSettings) => Promise<AnalysisResult>;
-  analyzeRepository?: (sources: SelectedSource[], settings: AnalysisSettings) => Promise<AnalysisResult>;
+  analyzeRepository?: typeof generateRepositoryAnalysis;
   draftIssue?: typeof generateIssueDraft;
   issueFetch?: typeof fetch;
 }
@@ -53,7 +55,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
       if ((origin && origin !== `http://${req.get('host')}`) || req.get('sec-fetch-site') === 'cross-site') {
         return res.status(403).json({ error: 'この操作はSpecQuestの画面から実行してください。' });
       }
-      if (!req.is('application/json')) return res.status(415).json({ error: 'JSONで送信してください。' });
+      if (!req.is('application/json') && !(req.path === '/uploads' && req.is('application/octet-stream'))) return res.status(415).json({ error: 'JSONで送信してください。' });
     }
     next();
   }, express.json({ limit: '128kb' }));
@@ -120,6 +122,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const url = normalizeUrl(req.body?.url);
     const id = store.repositoryByUrl(url, activeProject)?.id
       ?? createHash('sha256').update(activeProject).update('\0').update(url).digest('hex');
+    requireThat(!store.archived(activeProject,id), 'このリポジトリはゴミ箱から復元してください。',409);
     res.status(201).json(await sync({ id, url }, req.body, activeProject));
   });
   app.post('/api/repositories/:id/refresh', async (req, res) => {
@@ -150,28 +153,124 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
   app.get('/api/repositories/:id/analysis-scope', async (req, res) => {
     const project = projectId(req);
     const repo = store.repository(req.params.id, project);
-    res.json(await repositoryAnalysisScope(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project)));
+    res.json(await repositoryAnalysisScope(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project), req.query.baseCommit));
   });
   app.get('/api/repositories/:id/analyses', (req, res) => {
     const repo = repositoryFrom(req);
     res.json(store.listAnalyses(repo.id));
   });
-  function startAnalysis(project: string, repoId: string, commit: string, sources: SelectedSource[], settings: AnalysisSettings, coverage?: AnalysisCoverage): AnalysisJob {
+  app.get('/api/sources', async (req, res) => res.json(await projectSources(store, gitRoot, projectId(req))));
+  app.post('/api/uploads', express.raw({ type: 'application/octet-stream', limit: '8mb' }), async (req, res) => {
+    await saveFile(store, projectId(req), req.query.name, req.body, req.query.replace, req.query.version);
+    res.status(201).json({ saved: true });
+  });
+  app.get('/api/source-library', async (req,res) => {
+    const project = projectId(req);
+    const repos = store.repositories(project,true);
+    const trash = [...repos.map(r => ({ id:r.id, name:r.url })), ...store.uploads(project)].filter(s => store.archived(project,s.id));
+    const branches = Object.fromEntries(await Promise.all(store.repositories(project).map(async r =>
+      [r.id, await listBranches(gitRoot,r.id).catch(() => [])])));
+    const sets = store.db.prepare('SELECT id,name,choices FROM source_sets WHERE project=? ORDER BY name').all(project)
+      .map(row => ({ ...row, choices:JSON.parse(String(row.choices)) }));
+    res.json({trash,branches,sets});
+  });
+  app.patch('/api/sources/:id', (req,res) => {
+    const project = projectId(req), id = req.params.id;
+    requireThat([...store.repositories(project,true), ...store.uploads(project)].some(s => s.id === id),'情報源が見つかりません。',404);
+    const {action,name} = fields(req.body);
+    if (action === 'trash') store.db.prepare('INSERT OR IGNORE INTO source_trash VALUES (?,?)').run(project,id);
+    else if (action === 'restore') store.db.prepare('DELETE FROM source_trash WHERE project=? AND source=?').run(project,id);
+    else {
+      const old = store.upload(project,id);
+      if (action === 'rename') {
+        const path = cleaned(name,255);
+        requireThat(path && !/[\\/\x00-\x1f]/.test(path) && path.split('.').pop() === old.path.split('.').pop(),'拡張子を変えずに名前を入力してください。');
+        store.replaceUpload(project,id,req.body.version,{...old,path});
+      } else {
+        const row = store.db.prepare('SELECT content FROM upload_versions WHERE file=? AND digest=? AND name=?')
+          .get(id,cleaned(req.body.digest,64),cleaned(name,255));
+        requireThat(action === 'revert' && row,'過去の版が見つかりません。',404);
+        store.replaceUpload(project,id,req.body.version,JSON.parse(String(row.content)));
+      }
+    }
+    res.json({ok:true});
+  });
+  app.get('/api/sources/:id/file', (req,res) => {
+    const source = store.upload(projectId(req),req.params.id);
+    const versions = store.db.prepare('SELECT digest AS version,name,saved FROM upload_versions WHERE file=? ORDER BY saved DESC').all(req.params.id);
+    res.json({versions, text:source.values.join('\n')});
+  });
+  app.post('/api/source-sets', async (req,res) => {
+    const project = projectId(req);
+    const body = fields(req.body);
+    const id = body.id === undefined ? randomUUID() : cleaned(body.id,100);
+    if (body.id !== undefined) requireThat(store.db.prepare('SELECT 1 FROM source_sets WHERE id=? AND project=?').get(id,project),'セットが見つかりません。',404);
+    if (body.remove === true) store.db.prepare('DELETE FROM source_sets WHERE id=? AND project=?').run(id,project);
+    else {
+      const name = cleaned(body.name,80);
+      requireThat(name && Array.isArray(body.choices) && body.choices.length,'名前と情報源を指定してください。');
+      const allowed = new Map((await projectSources(store,gitRoot,project)).map(i => [i.id,i]));
+      const choices = body.choices.map((value:unknown) => {
+        const {id,branch,pin} = fields(value);
+        requireThat(typeof id === 'string' && allowed.delete(id),'情報源を確認してください。');
+        return {id,branch:branch ? cleaned(branch,1024) : undefined,pin:pin ? cleaned(pin,64) : undefined};
+      });
+      requireThat(!store.db.prepare('SELECT 1 FROM source_sets WHERE project=? AND name=? AND id<>?').get(project,name,id),'同名のセットがあります。',409);
+      store.db.prepare('INSERT INTO source_sets VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,choices=excluded.choices WHERE project=excluded.project')
+        .run(id,project,name,JSON.stringify(choices));
+    }
+    res.json({id});
+  });
+  app.get('/api/project-analyses', (req, res) => res.json(store.projectHistory(projectId(req))));
+  app.post('/api/project-analyses/preview', async (req, res) => {
+    const project = projectId(req);
+    const body = fields(req.body);
+    const settings = readAnalysisSettings(body.settings);
+    const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, '');
+    const query = store.db.prepare('SELECT 1 FROM observation_cache WHERE project=? AND key=?');
+    const counts = previewCache(sources, settings, key => Boolean(query.get(project, key)));
+    res.json({ ...counts, unreadable: coverage.unreadable.length });
+  });
+  app.post('/api/project-analyses', async (req, res) => {
+    const project = projectId(req);
+    const body = fields(req.body);
+    requireThat(body.confirmed === true, 'Codexへ送る資料を確認してください。');
+    requireThat(!analyzing, '別の解析が実行中です。', 409);
+    const title = cleaned(body.title ?? '', 100) || store.project(project).name + ' の仕様';
+    const settings = readAnalysisSettings(body.settings);
+    const options = readOptions(body.options);
+    const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, title);
+    coverage.options = options;
+    res.status(202).json(startAnalysis(project, null, '', sources, settings, coverage));
+  });
+
+  function startAnalysis(project: string, repoId: string | null, commit: string, sources: SelectedSource[], settings: AnalysisSettings, coverage?: AnalysisCoverage): AnalysisJob {
+    requireThat(!(repoId && store.archived(project,repoId)) && !coverage?.inputs?.some(input=>store.archived(project,input.id)),
+      'ゴミ箱の情報源は復元してから解析してください。',409);
     requireIncludedSources(sources, store.sourceExclusions(project));
     const usesDefault = settings.model === defaultAnalysisSettings.model && settings.effort === defaultAnalysisSettings.effort;
     const fingerprint = createHash('sha256').update(JSON.stringify({
       commit, sources, settings: usesDefault ? undefined : settings, coverage, questionScope: 'external-v1',
     })).digest('hex');
-    const existing = store.findAnalysis(repoId, fingerprint, Boolean(coverage));
+    const existing = repoId && store.findAnalysis(repoId, fingerprint, Boolean(coverage));
     if (existing) return existing;
     requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
     analyzing = true;
     try {
       const id = randomUUID();
-      store.createAnalysis(id, repoId, commit, fingerprint, sources, settings, coverage);
+      store.createAnalysis(id, repoId, commit, fingerprint, sources, settings, coverage, project);
       void (async () => {
         try {
-          const result = coverage ? { ...await analyzeRepository(sources, settings), coverage } : await generateAnalysis(sources, settings);
+          const cache = coverage?.inputs ? {
+            read(key: string) {
+              const row = store.db.prepare('SELECT observations FROM observation_cache WHERE project=? AND key=?').get(project,key);
+              return row && JSON.parse(String(row.observations));
+            },
+            write(key: string,data: unknown) {
+              store.db.prepare('INSERT OR REPLACE INTO observation_cache VALUES (?,?,?)').run(project,key,JSON.stringify(data));
+            },
+          } : undefined;
+          const result = coverage ? { ...await analyzeRepository(sources, settings, codexJson, coverage, cache), coverage } : await generateAnalysis(sources, settings);
           if (coverage) store.finishAndRegisterAnalysis(id, project, result);
           else store.finishAnalysis(id, result);
         } catch (error) {
@@ -190,13 +289,15 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
   app.post('/api/repositories/:id/analyses', async (req, res) => {
     const project = projectId(req);
     const repo = store.repository(req.params.id, project);
-    const { commit, selections, confirmed, settings } = fields(req.body);
+    requireThat(!store.archived(project,repo.id),'ゴミ箱の情報源は復元してから解析してください。',409);
+    const { commit, baseCommit, selections, confirmed, settings } = fields(req.body);
     requireThat(confirmed === true, 'Codexへ送る資料を確認してください。');
     requireThat(typeof commit === 'string', 'コミットSHAが不正です。');
+    requireThat(baseCommit === undefined || (typeof baseCommit === 'string' && selections === undefined), '比較元のコミットを確認してください。');
     const analysisSettings = readAnalysisSettings(settings);
     if (selections === undefined) {
       requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
-      const { sources, coverage } = await collectRepositorySources(gitRoot, repo.id, commit, store.sourceExclusions(project));
+      const { sources, coverage } = await collectRepositorySources(gitRoot, repo.id, commit, store.sourceExclusions(project), baseCommit);
       res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings, coverage));
       return;
     }
@@ -225,11 +326,20 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
   app.put('/api/sessions/:id/questions/:question/feedback', (req, res) => {
     res.json(store.recordFeedback(req.params.id, req.params.question, req.body, projectId(req)));
   });
+  app.post('/api/analyses/:id/checks', (req, res) => {
+    res.json(store.recordCheck(req.params.id, req.body?.findingId, projectId(req)));
+  });
   app.get('/api/discoveries', (req, res) => res.json(store.discoveries(projectId(req))));
   app.patch('/api/discoveries/:id', (req, res) => res.json(store.updateDiscovery(req.params.id, req.body, projectId(req))));
+  app.put('/api/issue-default', (req,res) => {
+    const project = projectId(req), id = req.body?.id;
+    requireThat(store.repositories(project).some(r=>r.id===id),'投稿先が見つかりません。',404);
+    store.db.prepare('INSERT OR REPLACE INTO issue_defaults VALUES (?,?)').run(project,id);
+    res.json({id});
+  });
   app.get('/api/discoveries/:id/issue', (req, res) => {
     const project = projectId(req);
-    res.json(issues.status(store.discovery(req.params.id, project), project));
+    res.json(issues.status(store.discovery(req.params.id, project), project,req.query.target));
   });
   app.post('/api/discoveries/:id/issue/draft', async (req, res) => {
     const item = store.discovery(req.params.id, projectId(req));
@@ -255,7 +365,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
 
   const dist = fileURLToPath(new URL('../../dist', import.meta.url));
   app.use(express.static(dist));
-  app.get(/^\/(?:quest|repositories|discoveries|admin)?\/?$/, (_req, res) => {
+  app.get(/^\/(?:quest|sources|repositories|discoveries|admin)?\/?$/, (_req, res) => {
     const index = join(dist, 'index.html');
     if (!existsSync(index)) return res.status(503).send('Run npm run build or use the Vite development server.');
     res.sendFile(index);
