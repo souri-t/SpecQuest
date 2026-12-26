@@ -1,6 +1,6 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import type { SelectedSource } from '../shared/contracts.js';
+import type { ExplorationProgress, SelectedSource } from '../shared/contracts.js';
 import { fields } from './common.js';
 
 // The parent supplies a snapshot. Tool arguments never address the filesystem.
@@ -59,7 +59,29 @@ function explore(name: unknown, args: Record<string, unknown>) {
   return results;
 }
 
-let explored = false;
+const progressFile = process.argv[2] + '.explored';
+const readFiles = new Set<string>();
+const progress: ExplorationProgress = { searches: 0, filesRead: 0 };
+
+function recordProgress(name: unknown, result: unknown) {
+  if (name === 'list_files') progress.lastAction = name;
+  else if (name === 'search_text') {
+    progress.searches++;
+    progress.lastAction = name;
+  } else if (name === 'read_file') {
+    const { sourceId, path, lines } = fields(result);
+    if (typeof sourceId !== 'string' || typeof path !== 'string' || !Array.isArray(lines) || !lines.length) return;
+    readFiles.add(sourceId);
+    progress.filesRead = readFiles.size;
+    progress.lastPath = path;
+    progress.lastAction = name;
+  } else return;
+
+  // Publish a complete snapshot without exposing search terms or document text.
+  writeFileSync(progressFile + '.tmp', JSON.stringify(progress), { mode: 0o600 });
+  renameSync(progressFile + '.tmp', progressFile);
+}
+
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) continue;
@@ -74,11 +96,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       result = { tools: tools.map(tool => ({ ...tool, annotations: { readOnlyHint: true, openWorldHint: false } })) };
       break;
     case 'tools/call':
-      result = { content: [{ type: 'text', text: JSON.stringify(explore(params.name, fields(params.arguments))) }] };
-      if (!explored && tools.some(tool => tool.name === params.name)) {
-        writeFileSync(process.argv[2] + '.explored', '');
-        explored = true;
-      }
+      const data = explore(params.name, fields(params.arguments));
+      recordProgress(params.name, data);
+      result = { content: [{ type: 'text', text: JSON.stringify(data) }] };
       break;
     default:
       console.log(JSON.stringify({ ...reply, error: { code: -32601, message: 'Method not found' } }));

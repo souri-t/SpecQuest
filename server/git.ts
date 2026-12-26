@@ -15,7 +15,7 @@ const customExclusionReason = '解析対象の除外設定に一致';
 const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
 const formats: [SourceKind, RegExp][] = [
   ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx|puml|plantuml|mmd|mermaid)$/i],
-  ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|razor|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i],
+  ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|razor|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|rc|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i],
   ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf|csproj|fsproj|vbproj)$/i],
 ];
 type GitCredentials = { username: string; token: string };
@@ -37,8 +37,13 @@ export function classify(path: string): SourceKind | null {
   if (parts.slice(0, -1).some((part) => excludedFolders.has(part))) return null;
   if (/^\.env(?:\.|$)|^(id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$)|\.npmrc$|\.netrc$)|\.(?:pem|key|p12|pfx|jks|kdbx)$/i.test(name)) return null;
   if (/^(readme|license|changelog|contributing)$/i.test(name)) return 'document';
+  if (isHtmlHelp(path)) return 'document';
   if (/^(dockerfile(?:\..+)?|containerfile|makefile|gemfile|procfile|\.gitignore|\.editorconfig)$/i.test(name)) return 'config';
   return formats.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
+}
+
+export function isHtmlHelp(path: string) {
+  return /(?:^|\/)(?:help|docs?|manuals?|documentation)\//i.test(path) && /\.html?$/i.test(path);
 }
 
 export function readSourceExclusions(value: unknown): string[] {
@@ -55,7 +60,7 @@ export function readSourceExclusions(value: unknown): string[] {
   return [...new Set(rules)];
 }
 
-function sourceExclusionMatcher(rules: readonly string[]) {
+export function sourceExclusionMatcher(rules: readonly string[]) {
   const names = new Set(rules.filter((rule) => !rule.includes('/') && !rule.startsWith('*.')));
   const paths = new Set(rules.filter((rule) => rule.includes('/') && !rule.endsWith('/')));
   const directories = rules.filter((rule) => rule.endsWith('/'));
@@ -173,7 +178,7 @@ export async function listTree(root: string, repoId: string, requestedCommit: un
   return { included, omitted };
 }
 
-async function readSource(root: string, repoId: string, file: GitFile): Promise<ExtractedSource> {
+export async function readSource(root: string, repoId: string, file: GitFile): Promise<ExtractedSource> {
   const buffer = await git(['cat-file', 'blob', file.blob], { cwd: join(root, repoId), maxBytes: fileLimit })
     .catch(() => { throw new Problem(422, 'Gitから本文を読み取れませんでした。'); });
   return extractSource(file, buffer);
@@ -194,7 +199,14 @@ export async function extractSource(file: Pick<SourceFile, 'path' | 'kind'>, buf
         env, input: buffer, maxBytes: fileLimit, timeout: 12000,
       })
       : buffer;
-    const content = normalizeText(new TextDecoder('utf-8', { fatal: true }).decode(text));
+    let decoded: string;
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(text);
+    } catch (error) {
+      if (!/\.rc$/i.test(file.path)) throw error;
+      decoded = new TextDecoder('shift_jis', { fatal: true }).decode(text);
+    }
+    const content = normalizeText(decoded);
     requireThat(content.trim() && !content.includes('\0'), 'UTF-8のテキストを読み取れません。', 422);
     requireThat(!/^version https:\/\/git-lfs\.github\.com\/spec\/v1\n/.test(content), 'Git LFSで管理されたファイルは対象外です。', 422);
     return { path: file.path, kind: file.kind, unit: 'line', values: content.split('\n'), digest };
@@ -220,7 +232,7 @@ function isTestPath(path: string) {
     (dotnetProject.test(name) && /(?:^|[._-])(?:tests?|unittests|integrationtests|testproject)\./i.test(name));
 }
 
-async function automaticTree(root: string, repoId: string, commit: unknown, rules: readonly string[]) {
+export async function automaticTree(root: string, repoId: string, commit: unknown, rules: readonly string[]) {
   const { included, omitted } = await listTree(root, repoId, commit, []);
   const projectFolders = new Map<string, boolean>();
   for (const file of included) {

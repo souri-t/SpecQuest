@@ -1,10 +1,12 @@
+import { FeatureMaps } from './features.js';
+import { LiveQuests } from './live.js';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { mkdirSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readOptions } from './quest-options.js';
+
 import { collectInputs, projectSources, saveFile } from './project-sources.js';
 import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
@@ -20,6 +22,8 @@ import type { AnalysisCoverage, AnalysisJob, AnalysisProgress, AnalysisSettings,
 import { readDiagram, renderPlantUml } from './diagram.js';
 
 interface AppOptions {
+  featureAsk?: typeof codexJson;
+  liveAsk?: typeof codexJson;
   dataDir: string;
   generateAnalysis?: typeof generate;
   analyzeRepository?: typeof generateRepositoryAnalysis;
@@ -27,7 +31,7 @@ interface AppOptions {
   issueFetch?: typeof fetch;
 }
 
-export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepository = generateRepositoryAnalysis, draftIssue = generateIssueDraft, issueFetch }: AppOptions) {
+export function makeApp({ dataDir, featureAsk, liveAsk, generateAnalysis = generate, analyzeRepository = generateRepositoryAnalysis, draftIssue = generateIssueDraft, issueFetch }: AppOptions) {
   mkdirSync(dataDir, { recursive: true });
   const gitRoot = join(dataDir, 'git');
   mkdirSync(gitRoot, { recursive: true });
@@ -88,6 +92,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const project = store.project(req.params.id);
     const rules = readSourceExclusions(req.body?.rules);
     store.saveSourceExclusions(project.id, rules);
+    scheduleMap(project.id);
     res.json({ rules });
   });
 
@@ -113,7 +118,9 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     refreshes.add(repo.id);
     try {
       const defaultBranch = await refreshRepository(gitRoot, repo, token ? { token, username } : undefined);
-      return store.saveRepository(repo, defaultBranch, activeProject);
+      const saved=store.saveRepository(repo, defaultBranch, activeProject);
+      scheduleMap(activeProject);
+      return saved;
     } finally {
       refreshes.delete(repo.id);
     }
@@ -161,9 +168,79 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const repo = repositoryFrom(req);
     res.json(store.listAnalyses(repo.id));
   });
+  const maps=new FeatureMaps(store,gitRoot,featureAsk);
+  const live = new LiveQuests(store, gitRoot, liveAsk);
+  app.get('/api/live', (req, res) => res.json(live.list(projectId(req))));
+  app.get('/api/live/:id', async (req, res) => {
+    res.json(await live.view(projectId(req), req.params.id, req.query.poll !== '1'));
+  });
+  app.post('/api/live/:id', async (req, res) => {
+    const project = projectId(req);
+    live.action(project, req.params.id, fields(req.body));
+    res.json(await live.view(project, req.params.id, false));
+  });
+  app.post('/api/live', async (req, res) => {
+    const project = projectId(req);
+    const body = fields(req.body);
+    requireThat(body.confirmed === true, 'Codexへ送る資料を確認してください。');
+    const settings = readAnalysisSettings(body.settings);
+    const options = maps.options(project, body.options, body.featureIds);
+    const title = cleaned(body.title ?? '', 100) || (options.features?.map(f=>f.name).join('・') ||
+      options.note || store.project(project).name).slice(0, 100);
+    const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, title);
+    res.status(201).json(live.create(project, title, coverage.inputs!, sources, options, settings, body.goal ?? 0, body.prefetch === true));
+  });
+  const mapJobs=new Map<string,{progress:string;controller:AbortController}>();
+  const mapErrors=new Map<string,string>();
+  const pendingMaps=new Map<string,NodeJS.Timeout>();
+  function scheduleMap(project:string) {
+    clearTimeout(pendingMaps.get(project));
+    pendingMaps.delete(project);
+    if(!maps.read(project).auto)return;
+    const timer=setTimeout(()=>{
+      pendingMaps.delete(project);
+      if(analyzing) return scheduleMap(project);
+      if(maps.read(project).auto)startMap(project);
+    },1500);
+    pendingMaps.set(project,timer.unref());
+  }
+  function startMap(project:string,force=false) {
+    requireThat(!analyzing,'別の解析が実行中です。',409);
+    analyzing=true;
+    const job={progress:'情報源を確認中',controller:new AbortController()};
+    mapJobs.set(project,job);
+    mapErrors.delete(project);
+    void maps.extract(project,force,s=>job.progress=s,job.controller.signal)
+      .catch(e=>mapErrors.set(project,job.controller.signal.aborted?'解析を中断しました。':e instanceof Problem?e.message:'機能の抽出に失敗しました。'))
+      .finally(()=>{mapJobs.delete(project);analyzing=false;});
+  }
+  app.get('/api/features',async(req,res)=>{
+    const project=projectId(req);
+    const {inputs,stamp}=await maps.snapshot(project);
+    const state=maps.read(project);
+    res.json({...state,inputs,stale:stamp!==state.stamp,items:maps.views(project,state),
+      progress:mapJobs.get(project)?.progress,error:mapErrors.get(project)});
+  });
+  app.post('/api/features', (req,res)=>{
+    const project=projectId(req);
+    if(req.body?.cancel===true) mapJobs.get(project)?.controller.abort();
+    else {
+      requireThat(req.body?.confirmed===true,'Codexへ送る資料を確認してください。');
+      startMap(project,req.body.force===true);
+    }
+    res.status(202).json({ok:true});
+  });
+  app.patch('/api/features',(req,res)=>{
+    const project=projectId(req);
+    requireThat(!mapJobs.has(project),'解析が終わるまでお待ちください。',409);
+    const result=maps.edit(project,fields(req.body));
+    if(req.body.action==="auto")scheduleMap(project);
+    res.json(result);
+  });
   app.get('/api/sources', async (req, res) => res.json(await projectSources(store, gitRoot, projectId(req))));
   app.post('/api/uploads', express.raw({ type: 'application/octet-stream', limit: '8mb' }), async (req, res) => {
     await saveFile(store, projectId(req), req.query.name, req.body, req.query.replace, req.query.version);
+    scheduleMap(projectId(req));
     res.status(201).json({ saved: true });
   });
   app.get('/api/source-library', async (req,res) => {
@@ -195,6 +272,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
         store.replaceUpload(project,id,req.body.version,JSON.parse(String(row.content)));
       }
     }
+    scheduleMap(project);
     res.json({ok:true});
   });
   app.get('/api/sources/:id/file', (req,res) => {
@@ -230,7 +308,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const settings = readAnalysisSettings(body.settings);
     const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, '');
     const query = store.db.prepare('SELECT 1 FROM observation_cache WHERE project=? AND key=?');
-    const counts = previewCache(sources, settings, key => Boolean(query.get(project, key)), readOptions(body.options));
+    const counts = previewCache(sources, settings, key => Boolean(query.get(project, key)), maps.options(project,body.options,body.featureIds));
     res.json({ ...counts, unreadable: coverage.unreadable.length });
   });
   app.post('/api/project-analyses', async (req, res) => {
@@ -238,10 +316,10 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const body = fields(req.body);
     requireThat(body.confirmed === true, 'Codexへ送る資料を確認してください。');
     requireThat(!analyzing, '別の解析が実行中です。', 409);
-    const title = cleaned(body.title ?? '', 100) || store.project(project).name + ' の仕様';
+    const title = cleaned(body.title ?? '', 100);
     const settings = readAnalysisSettings(body.settings);
-    const options = readOptions(body.options);
-    const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, title);
+    const options = maps.options(project,body.options,body.featureIds);
+    const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, title || (options.features?.map(f=>f.name).join("・") || store.project(project).name).slice(0,96)+" の仕様");
     coverage.mode = readMode(body.mode);
     coverage.options = options;
     res.status(202).json(startAnalysis(project, null, '', sources, settings, coverage));
@@ -353,13 +431,19 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
   app.post('/api/analyses/:id/retry', (req, res) => {
     const project = projectId(req);
     const input = store.analysisInput(req.params.id, project);
-    requireThat((input.state === 'failed' || input.state === 'cancelled') && req.body?.confirmed === true, '再送する資料を確認してください。');
+    const emptyQuest = input.state === 'succeeded' && input.coverage?.mode === 'normal' &&
+      store.analysis(req.params.id, project).result?.questions.length === 0;
+    requireThat((input.state === 'failed' || input.state === 'cancelled' || emptyQuest) && req.body?.confirmed === true, '再送する資料を確認してください。');
     if (input.state === 'cancelled' && input.coverage?.options) input.coverage.options.refresh = false;
     res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.sources, input.settings, input.coverage));
   });
   app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body, projectId(req))));
   app.get('/api/sets', (req, res) => res.json(store.sets(projectId(req))));
   app.post('/api/sets/:id/start', (req, res) => res.json(store.start(req.params.id, projectId(req))));
+  app.use('/api/sessions/:id', (req, _res, next) => {
+    requireThat(!store.db.prepare('SELECT 1 FROM live_quests WHERE id=?').get(req.params.id), '対話型Questから開いてください。', 409);
+    next();
+  });
   app.get('/api/sessions/:id', (req, res) => res.json(store.session(req.params.id, projectId(req))));
   app.put('/api/sessions/:id/questions/:question/answer', (req, res) => {
     res.json(store.answer(req.params.id, req.params.question, req.body?.selected, projectId(req)));
@@ -409,7 +493,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
 
   const dist = fileURLToPath(new URL('../../dist', import.meta.url));
   app.use(express.static(dist));
-  app.get(/^\/(?:quest|sources|repositories|discoveries|admin)?\/?$/, (_req, res) => {
+  app.get(/^\/(?:quest|sources|features|repositories|discoveries|admin)?\/?$/, (_req, res) => {
     const index = join(dist, 'index.html');
     if (!existsSync(index)) return res.status(503).send('Run npm run build or use the Vite development server.');
     res.sendFile(index);

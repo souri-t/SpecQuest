@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { questInstruction } from './quest-options.js';
+import { questInstruction, featureInstruction } from './quest-options.js';
 import type { AnalysisCoverage, AnalysisProgress, QuestOptions } from '../shared/contracts.js';
 import { findingKinds, diagramLanguages } from '../shared/contracts.js';
 import type { AnalysisResult, AnalysisSettings, SelectedSource } from '../shared/contracts.js';
@@ -50,7 +50,7 @@ function featureKey(path: string) {
   return feature && !/^(?:index|readme|config|program|app|main)$/.test(feature) ? feature : parts.at(-1) ?? feature;
 }
 
-function passagesFor(sources: SelectedSource[]): Passage[] {
+export function passagesFor(sources: SelectedSource[]): Passage[] {
   const passages: Passage[] = [];
   for (const source of sources) {
     let start = source.start;
@@ -88,7 +88,7 @@ function passagesFor(sources: SelectedSource[]): Passage[] {
     a.source.path.localeCompare(b.source.path) || a.start - b.start);
 }
 
-function batches<T>(items: T[], limit = batchLimit): T[][] {
+export function batches<T>(items: T[], limit = batchLimit): T[][] {
   const result: T[][] = [];
   let size = 2;
   let batch: T[] = [];
@@ -123,7 +123,7 @@ interface Cache {
   write(key: string, data: unknown): void;
 }
 
-function prepareAnalysis(sources: SelectedSource[], settings: AnalysisSettings) {
+function prepareAnalysis(sources: SelectedSource[], settings: AnalysisSettings, options?: QuestOptions) {
   const passages = passagesFor(sources);
   const diff = Boolean(sources[0]?.revision);
   // Preserve the revision through all reduction steps, even when the model shortens the details.
@@ -144,7 +144,7 @@ function prepareAnalysis(sources: SelectedSource[], settings: AnalysisSettings) 
 情報源を横断して同一機能の仕様と挙動を照合し、根拠が揃う場合は異なる出典のIDを併記した問題を優先してください。
 関係が不明な機能は混同せず、資料間で矛盾する場合は出題せず確認候補にしてください。
 Excelの各行はシート名、行番号、セル値の配列です。` : '';
-  const instruction = sharedInstruction + crossSource + (diff ? `
+  const instruction = sharedInstruction + featureInstruction(options) + crossSource + (diff ? `
 差分Questです。revision.side の before は比較元、after は比較先、context は両方に共通です。
 各観察の詳細に時点を明記してください。変更した箇所を関連する呼び出し元や仕様書と照合し、外部仕様の追加・変更・削除を優先して抽出してください。
 変更前後の差は矛盾ではありません。不一致や判断材料不足は比較先だけで評価してください。
@@ -154,7 +154,7 @@ Excelの各行はシート名、行番号、セル値の配列です。` : '';
   requireThat(input.length > 0, '本文を含む解析資料がありません。', 422);
   const mapPrompt = instruction + `
 同じ機能に関わる画面、公開API、ロジック、設定、仕様書を結び付けてください。利用者がどの画面や公開APIから操作し、その結果として何を確認できるかを抽出してください。
-利用者、前提条件、操作、結果、例外が分かる仕様を observations に最大12件まとめてください。根拠が揃う場合は複数ファイルを参照してください。`;
+利用者、前提条件、操作、結果、例外が分かる仕様を observations に最大12件まとめてください。根拠が揃う場合は複数ファイルを参照してください。${options?.features?.length||options?.note?'この分割部分に対象の仕様がなければ observations は空配列を返してください。対象外の仕様や記載がないこと自体は抽出しないでください。対象の具体的な条件・結果は画面名が不明でも保持します。':''}`;
   // Only cache observations derived from one source. Rebind local citation IDs on every run.
   const partitions = new Map<string, typeof input>();
   for (const p of input) {
@@ -208,7 +208,7 @@ function selectUnits<Unit extends { key: string; batch: { input?: SelectedSource
 // The preview never calls Codex or writes cache entries. A file needs work if any
 // of its passages is in a missing batch, even if its other batches are cached.
 export function previewCache(sources: SelectedSource[], settings: AnalysisSettings, has: (key: string) => boolean, options?: QuestOptions) {
-  const { units, byId } = prepareAnalysis(sources, settings);
+  const { units, byId } = prepareAnalysis(sources, settings, options);
   const files = new Set<string>();
   const missing = new Set<string>();
   const seen = new Set<string>();
@@ -236,7 +236,7 @@ export async function generateRepositoryAnalysis(sources: SelectedSource[], sett
   const options = coverage?.options;
   const constraints = questInstruction(options);
   const count = options?.count ?? 5;
-  const { byId, diff, instruction, mapPrompt, units } = prepareAnalysis(sources, settings);
+  const { byId, diff, instruction, mapPrompt, units } = prepareAnalysis(sources, settings, options);
   let combined: ReturnType<typeof readObservations> = [];
   const stats = { reused: 0, analyzed: 0 };
   if (coverage?.inputs) coverage.cache = stats;
@@ -295,7 +295,7 @@ export async function generateRepositoryAnalysis(sources: SelectedSource[], sett
   report?.({ stage: 'generating', extraction: extraction() });
   const raw = fields(await ask(finalSchema, instruction + `
 ここにある機能別の観察をすべて照合し、コア機能、共通条件、例外、文書と実装の矛盾を findings に最大${Math.max(10,count)}件まとめてください。
-findings の id は一意で30文字以内です。主要な利用場面を幅広く理解できる4択を questions に最大${count}問作ってください。${constraints}
+findings の id は一意で30文字以内です。指定範囲内の資料で確認できる条件や操作結果を問う4択を questions に最大${count}問作ってください。${constraints}
 ${externalQuestionInstruction}
 questions の analysisId は正答を直接裏付ける Documented または Implemented の項目IDです。矛盾や根拠不足が残る仕様からは出題しないでください。
 解説と確認候補の詳細は、利用者の操作・条件と画面や公開APIで確認できる結果を自然な日本語で説明してください。コード断片、内部識別子、ファイル名は本文に書かず、根拠IDで参照してください。
@@ -324,5 +324,5 @@ questions の analysisId は正答を直接裏付ける Documented または Imp
     }
   }
   if (validated.findings.length) report?.({ stage: 'reviewing', extraction: extraction() });
-  return reviewExternalQuestions(validated, settings, ask, combined, constraints, signal);
+  return reviewExternalQuestions(validated, settings, ask, combined, constraints, signal, options?.features);
 }

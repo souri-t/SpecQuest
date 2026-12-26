@@ -60,6 +60,7 @@ export interface EvidenceRef {
 }
 
 export interface Finding {
+  featureIds?: string[];
   id: string;
   kind: FindingKind;
   title: string;
@@ -76,6 +77,7 @@ export interface Diagram {
 }
 
 export interface QuestionDraft {
+  featureIds?: string[];
   analysisId: string;
   prompt: string;
   choices: string[];
@@ -94,6 +96,7 @@ export interface QuestionPrompt {
 }
 
 export interface Question extends QuestionPrompt {
+  featureIds?: string[];
   analysisId?: string;
   correctIndex: number;
   explanation: string;
@@ -218,8 +221,15 @@ export interface Analysis extends AnalysisSummary {
   result: AnalysisResult | null;
   error: string | null;
 }
+export interface ExplorationProgress {
+  searches: number;
+  filesRead: number;
+  lastAction?: 'list_files' | 'search_text' | 'read_file';
+  lastPath?: string;
+}
 export interface AnalysisProgress {
-  stage: 'exploring' | 'extracting' | 'combining' | 'generating' | 'reviewing';
+  stage: 'exploring' | 'extracting' | 'combining' | 'generating' | 'reviewing' | 'retrying';
+  exploration?: ExplorationProgress;
   extraction?: {
     total: number;
     toAnalyze: number;
@@ -308,6 +318,7 @@ export interface FileVersion { version: string; name: string; saved: string }
 export const levels = ['入門', '標準', '上級', '混合'] as const;
 export const angles = ['正常系','異常系','境界値','権限','状態遷移','データ整合性','API仕様','同時操作'] as const;
 export interface QuestOptions {
+  features?: Pick<Feature,"id"|"name"|"category">[];
   count: number;
   level: typeof levels[number];
   angles: string[];
@@ -324,4 +335,73 @@ export interface CachePreview {
   files: number;
   missing: number;
   unreadable: number;
+}
+
+export interface FeatureFact {
+  key: string;
+  spec: string;
+  evidence: EvidenceRef;
+}
+export interface Feature {
+  id: string;
+  category: string;
+  name: string;
+  description: string;
+  related: string[];
+  facts: FeatureFact[];
+  excluded: boolean;
+  status: '新規' | '変更' | '変更なし' | '削除候補' | '要確認' | '手動';
+}
+export interface FeatureView extends Feature {
+  answers: number;
+  correct: number;
+  discoveries: { id: string; title: string }[];
+}
+export interface FeatureMapData {
+  revision: number;
+  items: FeatureView[];
+  auto: boolean;
+  stale: boolean;
+  updated?: string;
+  progress?: string;
+  error?: string;
+  inputs: ProjectSource[];
+  cache?: { analyzed: number; reused: number; unreadable: number };
+}
+
+export interface LiveSummary {
+  id: string;
+  title: string;
+  status: 'active' | 'paused' | 'ended';
+  answered: number;
+  correct: number;
+  discoveries: number;
+  goal: number;
+  updated: string;
+}
+export interface LiveHistory {
+  question: Question;
+  selected: number | null;
+  feedback?: FeedbackType;
+  discoveryId?: string;
+}
+export interface LiveMessage {
+  question: string;
+  answer: string;
+  evidence: EvidenceRef[];
+  discoveryId?: string;
+}
+export interface LiveView extends LiveSummary {
+  revision: number;
+  inputs: ProjectSource[];
+  options: QuestOptions;
+  prefetch: boolean;
+  ready: boolean;
+  current?: QuestionPrompt;
+  history: LiveHistory[];
+  messages: LiveMessage[];
+  error?: string;
+  notice?: string;
+  changed: boolean;
+  job?: { kind: 'next' | 'chat' | 'prefetch'; progress?: AnalysisProgress; started: number };
 }

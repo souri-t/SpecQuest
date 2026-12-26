@@ -1,3 +1,5 @@
+import { Features } from './Features';
+import { LiveQuest } from './LiveQuest';
 import { useCallback, useEffect, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -38,6 +40,7 @@ const theme = createTheme({
 const links: { href: string; label: string; icon: IconName }[] = [
   { href: '/', label: 'プロジェクト', icon: 'folder' },
   { href: '/sources', label: '情報源', icon: 'layers' },
+  { href: '/features', label: '機能マップ', icon: 'git' },
   { href: '/quest', label: 'Quest', icon: 'quest' },
   { href: '/discoveries', label: 'Discovery Log', icon: 'log' },
 
@@ -124,10 +127,12 @@ function App() {
         : onAdmin ? <Projects projects={projects}
           onOpen={(id) => visit(projectPath('/sources', id))} onSave={saveProject} />
         : !activeProject ? <Alert severity="warning">プロジェクトが見つかりません。上のメニューから選択してください。</Alert>
+        : page === '/features' ? <Features key={activeProject.id} go={go} project={activeProject.name}/>
         : page === '/sources' ? <Sources key={activeProject.id} project={activeProject} go={go} analysisId={url.searchParams.get('analysis')} />
         : page === '/repositories' ? <Repositories key={activeProject.id} projectId={activeProject.id}
           repoId={url.searchParams.get('repo')} analysisId={url.searchParams.get('analysis')} go={go} />
         : page === '/discoveries' ? <Discoveries itemId={url.searchParams.get('item')} key={activeProject.id} go={go} />
+        : page === '/quest' && url.searchParams.get('live') ? <LiveQuest key={location} id={url.searchParams.get('live')!} go={go} />
         : <Quest key={activeProject.id} sid={url.searchParams.get('session')} go={go} initial={url.pathname === '/'} />}
     </main>
   </>;

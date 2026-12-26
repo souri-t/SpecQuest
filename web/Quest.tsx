@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, CircularProgress, TextField } from '@mui/material';
 import { api, ErrorNotice, errorMessage, Evidence, feedbackOptions, Heading, Icon, letters, Tone } from './ui';
 import { DiagramFigure } from './Diagrams';
+import { LiveList } from './LiveQuest';
 import type { FeedbackType, Navigate, QuestSet, Reflection, Session, SessionReference } from '../shared/contracts';
 
 export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; initial: boolean }) {
@@ -53,11 +54,7 @@ export function Quest({ sid, go, initial }: { sid: string | null; go: Navigate; 
     </Heading>
     <ErrorNotice message={error} />
     {!sets && !error && <CircularProgress size={25} aria-label="読み込み中" />}
-    {sets?.length === 0 && <section className="panel empty-state">
-      <span className="tile-icon"><Icon name="quest" size={25} /></span>
-      <h2>このプロジェクトにはまだQuestがありません</h2>
-      <p>情報源を追加して「Questを作成」から出題に使う資料を選んでください。</p>
-    </section>}
+    <LiveList go={go} empty={sets?.length===0} />
     <div className="quest-list">
       {sets?.map((set) => <article className="panel set-row" key={set.id}>
         <span className="tile-icon"><Icon name="quest" size={24} /></span>
@@ -155,7 +152,7 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             <Button type="submit" variant="contained" disabled={choice === null || busy}>回答を確定</Button>
           </div>
         </form> : <>
-          <div className="result-block">
+          <div className={correct ? 'result-block' : 'result-block incorrect'}>
             <h3 className={correct ? 'answer-verdict answer-correct' : 'answer-verdict'} tabIndex={-1} ref={rememberFocus}>
               {correct && <Icon name="check" />}
               {correct ? '正解' : '不正解'}

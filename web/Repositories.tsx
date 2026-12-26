@@ -218,6 +218,7 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
       onBack={() => selectAnalysis(null)} onRetry={selectAnalysis} /> : <>
       {commit && !scope && !error && <CircularProgress size={24} aria-label="解析対象を確認中" />}
       {scope && <RepositoryAnalysisStart key={commit + baseCommit} baseCommit={baseCommit} scope={scope} commit={commit} base={base}
+        go={go} branch={branch} repoId={repo.id}
         selectAnalysis={selectAnalysis} onExclusions={() => setShowExclusions(true)} />}
       {analyses && analyses.length > 0 && <section className="panel workspace-panel analysis-history">
         <h2>解析履歴・仕様チェック</h2>
@@ -263,14 +264,15 @@ export function AnalysisModeField({ mode, onChange, disabled }: {
 }) {
   return <TextField select fullWidth size="small" label="解析方式" value={mode} disabled={disabled}
     onChange={event => onChange(event.target.value as AnalysisMode)}
-    helperText={mode === 'normal' ? 'Codexが必要な資料を探索して直接出題します。仕様チェックは探索した範囲が対象です。'
+    helperText={mode === 'normal' ? 'このコミットを使い、回答と質問を保存しながら1問ずつ出題します。'
       : '対象資料を分割して仕様を抽出し、全体を照合して出題します。'}>
-    <MenuItem value="normal">簡易解析</MenuItem>
+    <MenuItem value="normal">対話型Quest</MenuItem>
     <MenuItem value="precise">精密解析</MenuItem>
   </TextField>;
 }
 
-function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalysis, onExclusions }: {
+function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalysis, onExclusions, go, branch, repoId }: {
+  go: Navigate; branch: string; repoId: string;
   baseCommit: string; scope: RepositoryAnalysisScope; commit: string; base: string; selectAnalysis: SelectAnalysis; onExclusions: () => void;
 }) {
   const [settings, setSettings] = useState(defaultAnalysisSettings);
@@ -282,6 +284,13 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
     setBusy(true);
     setError('');
     try {
+      if (!baseCommit && mode === 'normal') {
+        const session = await api<{ id: string }>('/live', 'POST', {
+          inputs: [{ id: repoId, version: commit, pin: commit, branch }], settings, confirmed: true,
+        });
+        go('/quest?live=' + session.id);
+        return;
+      }
       const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, baseCommit: baseCommit || undefined, mode: baseCommit ? 'precise' : mode, confirmed: true, settings });
       selectAnalysis(value.id);
     } catch (problem) { setError(errorMessage(problem)); }
@@ -302,7 +311,7 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
       : 'このコミットに解析対象の資料はありません。'}</p>
     <div className="button-row">
       <Button variant="contained" onClick={analyze} disabled={busy || !canAnalyze}>
-        {busy ? '解析資料を読み取り中…' : baseCommit ? '差分Questを作る' : '仕様を解析してクイズを作る'}
+        {busy ? '解析資料を読み取り中…' : baseCommit ? '差分Questを作る' : mode === 'normal' ? 'Questを開始' : '仕様を解析してクイズを作る'}
       </Button>
     </div>
     <ErrorNotice message={error} />
@@ -323,6 +332,7 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
 
 const stageLabels: Record<AnalysisProgress['stage'], string> = {
   exploring: '資料を探索して問題を生成しています',
+  retrying: '別の手がかりで資料を再確認し、問題を作り直しています',
   extracting: '仕様を抽出しています',
   combining: '仕様を統合しています',
   generating: '問題を生成しています',
@@ -340,6 +350,12 @@ function AnalysisStatus({ progress, elapsedMs, cancelling, onCancel }: {
   progress?: AnalysisProgress; elapsedMs?: number; cancelling: boolean; onCancel?: () => void;
 }) {
   const extraction = progress?.extraction;
+  const exploration = progress?.exploration;
+  const activity = exploration?.lastAction && {
+    list_files: 'ファイル一覧を確認',
+    search_text: '本文を検索',
+    read_file: '本文を読み取り',
+  }[exploration.lastAction];
   const completed = extraction ? extraction.analyzed + extraction.reused : 0;
   const percent = extraction ? Math.floor(100 * completed / extraction.total) : 0;
   const remaining = extraction?.estimatedRemainingMs;
@@ -347,6 +363,12 @@ function AnalysisStatus({ progress, elapsedMs, cancelling, onCancel }: {
     <CircularProgress size={22} aria-hidden="true" />
     <div style={{ flex: 1, minWidth: 0 }}>
       <h2>{cancelling ? '解析を中断しています' : progress ? stageLabels[progress.stage] : '資料を解析しています'}</h2>
+      {exploration && <>
+        <LinearProgress aria-label="簡易解析を実行中" sx={{ my: 1, borderRadius: 2 }} />
+        <p>本文を読んだファイル {exploration.filesRead}件 ・ 検索 {exploration.searches}回</p>
+        {activity && progress.stage !== 'reviewing' && <p>直近の操作　{activity}</p>}
+        {exploration.lastPath && <p style={{ overflowWrap: 'anywhere' }}>最後に読んだファイル　{exploration.lastPath}</p>}
+      </>}
       {!extraction && elapsedMs !== undefined && <p>経過 {durationLabel(elapsedMs)}</p>}
       {extraction && <>
         <p>仕様抽出 {completed} / {extraction.total}件（{percent}%）</p>
@@ -383,7 +405,10 @@ export function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
         setError('');
         if (value.state === 'running') timer = window.setTimeout(read, 1300);
       } catch (problem) {
-        if (alive) setError(errorMessage(problem));
+        if (alive) {
+          setError(errorMessage(problem));
+          timer = window.setTimeout(read, 3000);
+        }
       }
     }
     void read();
@@ -446,13 +471,13 @@ export function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
       <h2>クイズの登録結果</h2>
       <Tone>{analysis.registeredCount}件</Tone>
     </div>
-    {!analysis.setId && <p>出題できる問題はありませんでした。仕様チェックの結果もご確認ください。</p>}
+    {!analysis.setId && <Button variant="outlined" onClick={onBack}>出題条件を見直す</Button>}
     {analysis.setId && <Button variant="contained" onClick={startQuest} disabled={busy}>Questを始める</Button>}
     <ErrorNotice message={error} />
-  </section><SpecificationChecks id={id} go={go} /></>;
+  </section><SpecificationChecks id={id} go={go} retry={retry} retrying={busy} /></>;
 }
 
-function SpecificationChecks({ id, go }: { id: string; go: Navigate }) {
+function SpecificationChecks({ id, go, retry, retrying }: { id: string; go: Navigate; retry: () => void; retrying: boolean }) {
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -482,10 +507,17 @@ function SpecificationChecks({ id, go }: { id: string; go: Navigate }) {
     </div><Tone tone={checks.length ? 'amber' : 'neutral'}>確認候補 {checks.length}件</Tone></div>
     {coverage && !coverage.baseCommit && <p className="muted">{coverage.mode === 'normal' ? '簡易解析 · 探索した範囲で確認' : '精密解析'}</p>}
     {coverage?.options && <p className="muted">指定 {coverage.options.count}問 · {coverage.options.level} · {coverage.options.angles.join('、') || '観点おまかせ'}
+      {coverage.options.features?.length ? ' · 対象機能 ' + coverage.options.features.map(f=>f.name).join('、') : ''}
       {coverage.options.note && ' · ' + coverage.options.note}</p>}
     {coverage?.options?.quick && <p className="muted">一部の資料から生成 · 対象外の解析単位 {coverage.cache?.skipped ?? 0}件</p>}
     {coverage?.cache && <p className="muted">資料解析（分割単位）　再利用 {coverage.cache.reused}件 / 新規解析 {coverage.cache.analyzed}件</p>}
-    {coverage?.options && (analysis.result?.questions.length ?? 0) < coverage.options.count &&
+    {analysis.result?.questions.length === 0 && <Alert severity="warning">
+      {analysis.result.omitted?.questions
+        ? `出題案${analysis.result.omitted.questions}問は、根拠や出題範囲の検証で除外されました。`
+        : '今回確認した資料から、正答が一つに決まる出題案を作れませんでした。'}
+      {coverage?.mode === 'normal' && <div><Button disabled={retrying} onClick={retry}>同じ資料・条件で再探索</Button></div>}
+    </Alert>}
+    {coverage?.options && !!analysis.result?.questions.length && analysis.result.questions.length < coverage.options.count &&
       <Alert severity="info">指定数のうち、出題条件と根拠の検証を通った問題のみ登録しました。{analysis.result?.omitted?.questions ?? 0}問が検証で除外されました。</Alert>}
     {coverage?.inputs && <details className="omitted"><summary>使用した情報源 {coverage.inputs.length}件</summary>
       {coverage.inputs.map(i => <p key={i.id}>{i.name} · <code>{i.version}</code></p>)}</details>}

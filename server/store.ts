@@ -79,6 +79,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS issue_defaults (
         project TEXT PRIMARY KEY REFERENCES projects(id), repo TEXT REFERENCES repositories(id)
       );
+      CREATE TABLE IF NOT EXISTS feature_maps (
+        project TEXT PRIMARY KEY REFERENCES projects(id), data TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS feature_cache (
+        project TEXT REFERENCES projects(id), key TEXT, facts TEXT NOT NULL, PRIMARY KEY(project,key)
+      );
       CREATE TABLE IF NOT EXISTS observation_cache (
         project TEXT REFERENCES projects(id), key TEXT, observations TEXT NOT NULL, PRIMARY KEY(project,key)
       );
@@ -100,6 +106,15 @@ export class Store {
         complete INTEGER NOT NULL DEFAULT 0, startedAt TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS active_session ON sessions(setId) WHERE complete = 0;
+      CREATE TABLE IF NOT EXISTS live_quests (
+        id TEXT PRIMARY KEY REFERENCES sessions(id), project TEXT NOT NULL REFERENCES projects(id),
+        scope TEXT NOT NULL, sources TEXT NOT NULL, state TEXT NOT NULL, updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS live_project ON live_quests(project, updated);
+      CREATE TABLE IF NOT EXISTS live_knowledge (
+        project TEXT NOT NULL REFERENCES projects(id), scope TEXT NOT NULL, key TEXT NOT NULL,
+        finding TEXT NOT NULL, PRIMARY KEY(project, scope, key)
+      );
       CREATE TABLE IF NOT EXISTS responses (
         sessionId TEXT NOT NULL REFERENCES sessions(id), questionId TEXT NOT NULL, selected INTEGER NOT NULL,
         PRIMARY KEY (sessionId, questionId)
@@ -525,13 +540,15 @@ export class Store {
       (SELECT id FROM sessions AS finished WHERE finished.setId = quest_sets.id AND finished.complete = 1
         ORDER BY finished.startedAt DESC LIMIT 1) AS completedSession
       FROM quest_sets LEFT JOIN sessions ON sessions.setId = quest_sets.id AND sessions.complete = 0
-      WHERE quest_sets.projectId = ? ORDER BY quest_sets.createdAt DESC`).all(projectId) as unknown as SetRow[];
+      WHERE quest_sets.projectId = ? AND NOT EXISTS (SELECT 1 FROM live_quests WHERE id = quest_sets.id)
+      ORDER BY quest_sets.createdAt DESC`).all(projectId) as unknown as SetRow[];
     return rows.map(({ id, title, origin, questions, activeSession, completedSession }) =>
       ({ id, title, origin: parse<QuestOrigin>(origin), count: parse<Question[]>(questions).length, activeSession, completedSession }));
   }
 
   start(setId: string, projectId: string): SessionReference {
     return this.transaction(() => {
+      requireThat(!this.db.prepare('SELECT 1 FROM live_quests WHERE id=?').get(setId), '対話型Questから再開してください。', 409);
       requireThat(this.db.prepare('SELECT id FROM quest_sets WHERE id = ? AND projectId = ?').get(setId, projectId),
         'Questが見つかりません。', 404);
       const current = this.db.prepare('SELECT id FROM sessions WHERE setId = ? AND complete = 0')
@@ -586,10 +603,14 @@ export class Store {
         return this.session(id, projectId);
       }
       requireThat(!row.complete && questions[row.position]?.id === questionId, '現在の問題に回答してください。', 409);
-      this.db.prepare('INSERT INTO responses VALUES (?, ?, ?)').run(id, questionId, selected);
-      this.addDiscovery(id, questionId);
+      this.saveAnswer(id, questionId, selected);
       return this.session(id, projectId);
     });
+  }
+
+  saveAnswer(id: string, questionId: string, selected: number) {
+    this.db.prepare('INSERT INTO responses VALUES (?, ?, ?)').run(id, questionId, selected);
+    this.addDiscovery(id, questionId);
   }
 
   skip(id: string, questionId: string, projectId: string) {
@@ -708,7 +729,7 @@ export class Store {
       if (git.kind === 'project') git.name = (git.inputs ?? []).map(i => i.name).join('、');
       return { ...row, origin: git, title: git.name + ' · 仕様チェック', recognition: '', userEvidence: '',
         type: check.kind === 'Discrepancy' ? 'Discrepancy' : 'Undetermined', detail: check.detail,
-        question: { id: check.id, topic: check.title, prompt: check.title, evidence: check.evidence,
+        question: { featureIds: check.featureIds, id: check.id, topic: check.title, prompt: check.title, evidence: check.evidence,
           choices: [], correctIndex: -1, explanation: check.detail } };
     }
     const question = parse<Question[]>(questions).find((item) => item.id === row.questionId);

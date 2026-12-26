@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Checkbox, CircularProgress, TextField, MenuItem, Dialog, DialogTitle, DialogContent, DialogActions, Alert } from '@mui/material';
+import { Features } from './Features';
 import { angles, levels, defaultOptions, defaultAnalysisSettings } from '../shared/contracts';
-import type { CachePreview, AnalysisJob, AnalysisMode, Navigate, Project, ProjectSource, Branch, SourceSet, SourceChoice, FileVersion } from '../shared/contracts';
-import { AnalysisRegistrationPanel, AnalysisModeField, AnalysisSettingsFields, RepositoryDialog } from './Repositories';
+import type { LiveView, FeatureMapData, CachePreview, AnalysisJob, AnalysisMode, Navigate, Project, ProjectSource, Branch, SourceSet, SourceChoice, FileVersion } from '../shared/contracts';
+import { AnalysisRegistrationPanel, AnalysisSettingsFields, RepositoryDialog } from './Repositories';
 import { api, dateLabel, ErrorNotice, errorMessage, Heading, Icon, Tone } from './ui';
 
 type Library = { sets: SourceSet[]; trash: {id:string; name:string}[]; branches: Record<string,Branch[]> };
@@ -20,8 +21,17 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
   const replace = useRef<ProjectSource | null>(null);
   const [adding, setAdding] = useState(false);
   const [mode, setMode] = useState<AnalysisMode>('normal');
+  const [goal,setGoal] = useState('');
+  const [prefetch,setPrefetch] = useState(false);
+  const [restart,setRestart] = useState(()=>new URLSearchParams(location.search).get('restart'));
   const [settings, setSettings] = useState(defaultAnalysisSettings);
   const [options,setOptions] = useState(defaultOptions);
+  const [choosing,setChoosing]=useState(false);
+  const [featureIds,setFeatureIds]=useState(()=>new URLSearchParams(location.search).get('features')?.split(',').filter(Boolean)??[]);
+  const [features,setFeatures]=useState<FeatureMapData>();
+  useEffect(()=>{
+    if(!analysisId&&featureIds.length&&!features) api<FeatureMapData>('/features').then(setFeatures).catch(e=>setError(errorMessage(e)));
+  },[analysisId,featureIds,features]);
   const [title, setTitle] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -42,6 +52,25 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
     }
     return () => { current = false; };
   }, [revision, analysisId]);
+
+  useEffect(()=>{
+    if(!restart || !sources)return;
+    let active=true;
+    api<LiveView>('/live/'+encodeURIComponent(restart)).then(previous=>{
+      if(!active)return;
+      const ids=previous.inputs.map(i=>i.id);
+      setDisabled(sources.filter(s=>!ids.includes(s.id)).map(s=>s.id));
+      setRefs(Object.fromEntries(previous.inputs.filter(i=>i.branch).map(i=>[i.id,{id:i.id,branch:i.branch}])));
+      setTitle(previous.title);
+      setOptions({...previous.options,features:undefined,count:5});
+      setGoal(previous.goal?String(previous.goal):'');
+      setPrefetch(previous.prefetch);
+      setFeatureIds(previous.options.features?.map(f=>f.id)??[]);
+      setWarning('前回の情報源のうち利用可能な最新版を選択しました。対象とブランチを確認してください。');
+      setRestart(null);
+    }).catch(e=>{if(active){setError(errorMessage(e));setRestart(null);}});
+    return ()=>{active=false;};
+  },[restart,sources]);
 
   const running = history.find(job => job.state === 'running');
   useEffect(() => {
@@ -84,11 +113,11 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
   });
   const selected = rowsWithRefs.filter(s => !disabled.includes(s.id));
   const inputs = selected.map(({ id, version, branch, pin }) => ({ id, version, branch, pin }));
-  const previewOptions = options.quick
-    ? { ...defaultOptions, quick: true, count: options.count || 1, refresh: options.refresh }
+  const previewOptions = options.quick||options.note
+    ? { ...defaultOptions, note:options.note, quick: !!options.quick, count: options.count || 1, refresh: options.refresh }
     : undefined;
   const previewKey = mode === 'precise' && !analysisId && inputs.length && inputs.every(i => i.version)
-    ? JSON.stringify({ inputs, settings, options: previewOptions }) : '';
+    ? JSON.stringify({ inputs, settings, featureIds, options: previewOptions }) : '';
   const currentSet = library.sets.find(s => s.id === preset);
   function applySet(id:string) {
     setPreset(id);
@@ -138,9 +167,17 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
     setBusy('資料を準備中…');
     setGenerationError('');
     try {
-      const generationOptions = mode === 'normal' ? { ...options, quick: false, refresh: false } : options;
+      if(mode==='normal'){
+        const live=await api<{id:string}>('/live','POST',{
+          inputs,title,featureIds,options:{...options,count:1,quick:false,refresh:false},settings,
+          goal:Number(goal),prefetch,confirmed:true,
+        });
+        if(alive.current)go('/quest?live='+live.id);
+        return;
+      }
+      const generationOptions=options;
       const job = await api<AnalysisJob>('/project-analyses', 'POST', {
-        inputs, title, options: generationOptions, settings, mode, confirmed: true,
+        inputs, title, featureIds, options: generationOptions, settings, mode, confirmed: true,
       });
       if (alive.current) {
         applySet('');
@@ -241,12 +278,30 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
       <aside className="workspace-stack">
         <section className="panel workspace-panel generation">
           <h2>新しいQuest</h2>
+          <div>
+            <strong>出題対象　{featureIds.length?featureIds.length+'機能':'全体'}</strong>
+            <Button disabled={!!busy} onClick={()=>setChoosing(true)}>機能マップで選択</Button>
+            {featureIds.map(id=><Button key={id} variant="outlined" size="small" disabled={!!busy}
+              onClick={()=>setFeatureIds(ids=>ids.filter(v=>v!==id))}>{features?.items.find(f=>f.id===id)?.name??'選択した機能'} ×</Button>)}
+            {!!featureIds.length&&features?.stale&&<Alert severity="warning">マップ作成後に情報源が変更されました。選択中の資料で検証します。</Alert>}
+          </div>
+          <TextField label="何について学びますか？（任意）" placeholder="例　注文キャンセル時の返金条件に限定して出題" multiline maxRows={4} value={options.note} disabled={!!busy}
+            slotProps={{htmlInput:{maxLength:600}}} onChange={e=>setOptions({...options,note:e.target.value})}/>
+          <TextField select label="学習方法" value={mode} disabled={!!busy} onChange={e=>setMode(e.target.value as AnalysisMode)}>
+            <MenuItem value="normal">対話型Quest · 1問ずつ</MenuItem>
+            <MenuItem value="precise">精密解析 · まとめて出題</MenuItem>
+          </TextField>
+          <details className="live-settings" key={mode} open={mode==='precise'}>
+            <summary>詳細設定</summary>
+            <div className="workspace-stack">
           <TextField label="Quest名（任意）" value={title} disabled={!!busy} placeholder={project.name + ' の仕様'}
             onChange={e => setTitle(e.target.value)} slotProps={{ htmlInput: { maxLength: 100 } }} />
           <div className="revision-fields">
+            {mode==='normal'?<TextField label="目標（空欄で無制限）" type="number" value={goal} disabled={!!busy}
+              slotProps={{htmlInput:{min:1,max:100}}} onChange={e=>setGoal(e.target.value)}/>:
             <TextField label="出題数（1〜20）" type="number" disabled={!!busy} value={options.count || ''}
-              slotProps={{htmlInput:{min:1,max:20}}} onChange={e=>setOptions({...options,count:Number(e.target.value)})}/>
-            <TextField label="難易度" select disabled={!!busy} value={options.level}
+              slotProps={{htmlInput:{min:1,max:20}}} onChange={e=>setOptions({...options,count:Number(e.target.value)})}/>}
+          <TextField label="難易度" select disabled={!!busy} value={options.level}
               onChange={e=>setOptions({...options,level:e.target.value as typeof options.level})}>
               {levels.map(level=><MenuItem key={level} value={level}>{level}</MenuItem>)}
             </TextField>
@@ -255,9 +310,6 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
             <div className="angle-list">{angles.map(a=><label key={a}><Checkbox size="small" disabled={!!busy} checked={options.angles.includes(a)}
               onChange={(_,v)=>setOptions({...options,angles:v ? [...options.angles,a] : options.angles.filter(x=>x!==a)})}/>{a}</label>)}</div>
           </div>
-          <TextField label="追加指示（任意）" multiline maxRows={4} value={options.note} disabled={!!busy}
-            slotProps={{htmlInput:{maxLength:600}}} onChange={e=>setOptions({...options,note:e.target.value})}/>
-          <AnalysisModeField mode={mode} onChange={setMode} disabled={!!busy} />
           <AnalysisSettingsFields settings={settings} setSettings={setSettings} busy={!!busy} />
           {mode === 'precise' && <>
             <div>
@@ -267,16 +319,19 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
             </div>
             <label className="muted"><Checkbox disabled={!!busy} checked={options.refresh} onChange={(_,v)=>setOptions({...options,refresh:v})}/>キャッシュを使わず再解析</label>
           </>}
+          {mode==='normal'&&<label><Checkbox checked={prefetch} disabled={!!busy} onChange={(_,v)=>setPrefetch(v)}/>回答後に次の1問を先行生成</label>}
+            </div>
+          </details>
           <strong>選択中 {selected.length} / {sources?.length ?? 0}件</strong>
           {previewKey && <CacheEstimate key={previewKey} selection={previewKey} refresh={options.refresh} />}
-          <p className="muted">生成時に選択した資料の内容をCodexに送ります。{mode === 'precise' && '全件再利用でも出題と検証は行います。'}</p>
-          {running ? <>
+          <p className="muted">選択した資料をCodexに送ります。{mode==='normal'&&'回答や質問を次の出題に使い、会話を保存します。'}{mode === 'precise' && '全件再利用でも出題と検証は行います。'}</p>
+          {running && mode==='precise' ? <>
             <Alert severity="info">「{running.title}」を解析中です。完了後に新しいQuestを生成できます。</Alert>
             <Button variant="contained" onClick={() => showJob(running.id)}>解析中のQuestを開く</Button>
           </> : <>
             <ErrorNotice message={generationError} />
-            <Button variant="contained" disabled={!!busy || !Number.isInteger(options.count) || options.count < 1 || options.count > 20 || !selected.length || selected.some(s => !s.version)}
-              onClick={generate}>{busy || 'Questを生成する'}</Button>
+            <Button variant="contained" disabled={!!busy || !!restart || (mode==='normal' ? !!goal && (!Number.isInteger(Number(goal)) || Number(goal)<1 || Number(goal)>100) : !Number.isInteger(options.count) || options.count < 1 || options.count > 20) || !selected.length || selected.some(s => !s.version)}
+              onClick={generate}>{busy || (mode==='normal'?'Questを開始':'Questを生成する')}</Button>
           </>}
           <Button onClick={() => go('/quest')}>Quest一覧を見る</Button>
         </section>
@@ -289,6 +344,16 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
         </section>}
       </aside>
     </div>
+    {choosing&&<Dialog open maxWidth="lg" fullWidth onClose={()=>setChoosing(false)}>
+      <DialogContent>
+        <Features project={project.name} go={go} picker={{ids:featureIds,apply:ids=>{
+          setFeatures(undefined);
+          setFeatureIds(ids);
+          setChoosing(false);
+        }}}/>
+      </DialogContent>
+      <DialogActions><Button onClick={()=>setChoosing(false)}>閉じる</Button></DialogActions>
+    </Dialog>}
     {file && <Dialog open fullWidth maxWidth="md" onClose={()=>setFile(null)}>
       <DialogTitle>{file.source.name}</DialogTitle>
       <DialogContent dividers>
