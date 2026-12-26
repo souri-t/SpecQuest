@@ -164,11 +164,12 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             {!correct && <div className="answer-summary"><span>資料の回答</span>
               <strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong>
             </div>}
-            <details className="answer-details" key={question.id}>
-              <summary>資料に基づく回答</summary>
+            <section className="spec-explanation">
+              <h4>資料に基づく外部仕様</h4>
               <p>{question.explanation}</p>
-              <Evidence evidence={question.evidence} commit={origin.commit} />
-            </details>
+            </section>
+            <h4>根拠資料（{question.evidence.length}件）</h4>
+            <Evidence key={question.id} evidence={question.evidence} commit={origin.commit} collapseCode />
           </div>
           <form onSubmit={(event) => {
             event.preventDefault();

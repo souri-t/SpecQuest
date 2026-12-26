@@ -393,6 +393,10 @@ export class Store {
       .run(id, repoId, commit, fingerprint, 'running', JSON.stringify(sources), now(), JSON.stringify(settings), coverage ? JSON.stringify(coverage) : null, project ?? null, repoId);
   }
 
+  cancelAnalysis(id: string) {
+    this.db.prepare("UPDATE analyses SET state = 'cancelled' WHERE id = ? AND state = 'running'").run(id);
+  }
+
   finishAnalysis(id: string, result: AnalysisResult | null, error?: string) {
     this.db.prepare('UPDATE analyses SET state = ?, result = ?, error = ? WHERE id = ?')
       .run(error ? 'failed' : 'succeeded', result ? JSON.stringify(result) : null, error ?? null, id);

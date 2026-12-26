@@ -19,6 +19,7 @@ const lunaEfforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const fullEfforts = [...lunaEfforts, 'ultra'] as const;
 export const analysisModels = {
   'gpt-6-luna': { label: 'GPT-6 Luna', efforts: lunaEfforts },
+  'gpt-6.1-terra': { label: 'GPT-6.1 Terra', efforts: fullEfforts },
   'gpt-6.2-sol': { label: 'GPT-6.2 Sol', efforts: fullEfforts },
   'gpt-6.2-astra': { label: 'GPT-6.2 Astra', efforts: fullEfforts },
 } as const;
@@ -138,10 +139,12 @@ export interface SourceTree {
 export interface RepositoryAnalysisScope extends SourceTree {
   testFiles: number;
 }
+export type AnalysisMode = 'normal' | 'precise';
 export interface AnalysisCoverage {
+  mode?: AnalysisMode;
   inputs?: ProjectSource[];
   options?: QuestOptions;
-  cache?: { reused: number; analyzed: number };
+  cache?: { reused: number; analyzed: number; skipped?: number };
   title?: string;
   baseCommit?: string;
   files: number;
@@ -199,7 +202,7 @@ export interface AnalysisResult {
   omitted?: { findings: number; questions: number };
   coverage?: AnalysisCoverage;
 }
-export type AnalysisState = 'running' | 'succeeded' | 'failed';
+export type AnalysisState = 'running' | 'succeeded' | 'failed' | 'cancelled';
 export interface AnalysisSummary {
   checkCount?: number;
   baseCommit?: string | null;
@@ -215,7 +218,20 @@ export interface Analysis extends AnalysisSummary {
   result: AnalysisResult | null;
   error: string | null;
 }
+export interface AnalysisProgress {
+  stage: 'exploring' | 'extracting' | 'combining' | 'generating' | 'reviewing';
+  extraction?: {
+    total: number;
+    toAnalyze: number;
+    analyzed: number;
+    reused: number;
+    estimatedRemainingMs?: number;
+  };
+}
 export interface AnalysisRegistration extends Pick<Analysis, 'id' | 'repoId' | 'state' | 'setId' | 'error'> {
+  progress?: AnalysisProgress;
+  elapsedMs?: number;
+  cancelling?: boolean;
   registeredCount: number;
   pendingRegistration: boolean;
 }
@@ -296,10 +312,12 @@ export interface QuestOptions {
   angles: string[];
   note: string;
   refresh: boolean;
+  quick?: boolean;
 }
 export const defaultOptions: QuestOptions = { count: 5, level: '標準', angles: [], note: '', refresh: false };
 
 export interface CachePreview {
+  skipped?: number;
   reused: number;
   analyzed: number;
   files: number;

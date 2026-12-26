@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
-  MenuItem, TextField } from '@mui/material';
+  LinearProgress, MenuItem, TextField } from '@mui/material';
 import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, Tone } from './ui';
 import { RepositoryIssueSettings } from './Issues';
 import { SourceExclusionsDialog } from './SourceExclusions';
 import { analysisModels, defaultAnalysisSettings, reasoningLabels } from '../shared/contracts';
 import type {
-  Analysis, AnalysisJob, AnalysisRegistration, AnalysisSettings, AnalysisSummary, Branch, Branches, CommitEntry, Navigate,
+  Analysis, AnalysisJob, AnalysisMode, AnalysisProgress, AnalysisRegistration, AnalysisSettings, AnalysisSummary, Branch, Branches, CommitEntry, Navigate,
   ReasoningEffort, Repository, RepositoryAnalysisScope, SessionReference,
 } from '../shared/contracts';
 
@@ -194,7 +194,7 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
         </div>
         <TextField select label="比較元（差分Quest）" value={baseCommit} sx={{ mt: 2 }}
           onChange={event => setBaseCommit(event.target.value)} slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }}>
-          <MenuItem value="">比較しない · 通常のQuest</MenuItem>
+          <MenuItem value="">比較しない</MenuItem>
           {Array.from(comparisons).map(([sha, label]) =>
               <MenuItem key={sha} value={sha} disabled={sha === commit}>{sha.slice(0, 10)} · {label}</MenuItem>)}
           {baseCommit && !comparisons.has(baseCommit) &&
@@ -223,7 +223,7 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
         <h2>解析履歴・仕様チェック</h2>
         {analyses.map((item) => <button key={item.id} type="button" className="history-row" onClick={() => selectAnalysis(item.id)}>
           <span>{dateLabel(item.createdAt)}{!!item.checkCount && <Tone tone="amber">要確認 {item.checkCount}件</Tone>}</span><code>{item.baseCommit && '差分 ' + item.baseCommit.slice(0, 8) + ' → '}{item.commit.slice(0, 10)}</code>
-          <Tone tone={item.state === 'failed' ? 'amber' : 'blue'}>{item.setId ? '登録済み' : { failed: '失敗', running: '解析中', succeeded: '解析完了' }[item.state]}</Tone>
+          <Tone tone={item.state === 'failed' ? 'amber' : 'blue'}>{item.setId ? '登録済み' : { failed: '失敗', running: '解析中', succeeded: '解析完了', cancelled: '中断' }[item.state]}</Tone>
           <Icon name="chevron" size={17} />
         </button>)}
       </section>}
@@ -237,10 +237,44 @@ function RepositoryWorkspace({ repo, projectId, analysisId, selectAnalysis, go, 
   </div>;
 }
 
+export function AnalysisSettingsFields({ settings, setSettings, busy }: {
+  settings: AnalysisSettings;
+  setSettings: (settings: AnalysisSettings) => void;
+  busy: boolean;
+}) {
+  return <div className="source-model-settings">
+    <TextField select size="small" label="解析モデル" value={settings.model} disabled={busy}
+      onChange={(event) => {
+        const model = event.target.value as AnalysisSettings['model'];
+        const efforts: readonly ReasoningEffort[] = analysisModels[model].efforts;
+        setSettings({ model, effort: efforts.includes(settings.effort) ? settings.effort : defaultAnalysisSettings.effort });
+      }}>
+      {Object.entries(analysisModels).map(([id, model]) => <MenuItem key={id} value={id}>{model.label}</MenuItem>)}
+    </TextField>
+    <TextField select size="small" label="推論レベル" value={settings.effort} disabled={busy}
+      onChange={(event) => setSettings({ ...settings, effort: event.target.value as ReasoningEffort })}>
+      {analysisModels[settings.model].efforts.map((effort) => <MenuItem key={effort} value={effort}>{reasoningLabels[effort]}</MenuItem>)}
+    </TextField>
+  </div>;
+}
+
+export function AnalysisModeField({ mode, onChange, disabled }: {
+  mode: AnalysisMode; onChange: (mode: AnalysisMode) => void; disabled: boolean;
+}) {
+  return <TextField select fullWidth size="small" label="解析方式" value={mode} disabled={disabled}
+    onChange={event => onChange(event.target.value as AnalysisMode)}
+    helperText={mode === 'normal' ? 'Codexが必要な資料を探索して直接出題します。仕様チェックは探索した範囲が対象です。'
+      : '対象資料を分割して仕様を抽出し、全体を照合して出題します。'}>
+    <MenuItem value="normal">簡易解析</MenuItem>
+    <MenuItem value="precise">精密解析</MenuItem>
+  </TextField>;
+}
+
 function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalysis, onExclusions }: {
   baseCommit: string; scope: RepositoryAnalysisScope; commit: string; base: string; selectAnalysis: SelectAnalysis; onExclusions: () => void;
 }) {
   const [settings, setSettings] = useState(defaultAnalysisSettings);
+  const [mode, setMode] = useState<AnalysisMode>('normal');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -248,7 +282,7 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
     setBusy(true);
     setError('');
     try {
-      const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, baseCommit: baseCommit || undefined, confirmed: true, settings });
+      const value = await api<AnalysisJob>(base + '/analyses', 'POST', { commit, baseCommit: baseCommit || undefined, mode: baseCommit ? 'precise' : mode, confirmed: true, settings });
       selectAnalysis(value.id);
     } catch (problem) { setError(errorMessage(problem)); }
     finally { setBusy(false); }
@@ -259,11 +293,12 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
   const labels = { added: '追加', modified: '変更', deleted: '削除' };
   return <section className="panel workspace-panel repository-analysis-start">
     <h2>{baseCommit ? '差分Quest' : '仕様解析'}</h2>
+    {!baseCommit && <AnalysisModeField mode={mode} onChange={setMode} disabled={busy} />}
     {baseCommit && <><p><code>{baseCommit.slice(0, 10)} → {commit.slice(0, 10)}</code></p>
       <div className="button-row">{(['added', 'modified', 'deleted'] as const).map(kind =>
         <Tone key={kind}>{labels[kind]} {changes.filter(f => f.change === kind).length}ファイル</Tone>)}</div></>}
     <p>{baseCommit ? changes.length ? `変更前後の資料と共通の資料 ${scope.included.length - changes.length} 件をCodexに送り、外部仕様の変更を出題します。`
-      : '対象ファイルに差分がありません。別の比較元を選んでください。' : scope.included.length ? `テストコードを除いた資料 ${scope.included.length} 件をCodexに送信し、検証を通ったクイズを登録します。`
+      : '対象ファイルに差分がありません。別の比較元を選んでください。' : scope.included.length ? `テストコードを除いた資料 ${scope.included.length} 件を対象に、検証を通ったクイズを登録します。`
       : 'このコミットに解析対象の資料はありません。'}</p>
     <div className="button-row">
       <Button variant="contained" onClick={analyze} disabled={busy || !canAnalyze}>
@@ -273,20 +308,7 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
     <ErrorNotice message={error} />
     <details className="omitted">
       <summary>解析設定</summary>
-      <div className="source-model-settings">
-        <TextField select size="small" label="解析モデル" value={settings.model} disabled={busy}
-          onChange={(event) => {
-            const model = event.target.value as AnalysisSettings['model'];
-            const efforts: readonly ReasoningEffort[] = analysisModels[model].efforts;
-            setSettings({ model, effort: efforts.includes(settings.effort) ? settings.effort : defaultAnalysisSettings.effort });
-          }}>
-          {Object.entries(analysisModels).map(([id, model]) => <MenuItem key={id} value={id}>{model.label}</MenuItem>)}
-        </TextField>
-        <TextField select size="small" label="推論レベル" value={settings.effort} disabled={busy}
-          onChange={(event) => setSettings({ ...settings, effort: event.target.value as ReasoningEffort })}>
-          {analysisModels[settings.model].efforts.map((effort) => <MenuItem key={effort} value={effort}>{reasoningLabels[effort]}</MenuItem>)}
-        </TextField>
-      </div>
+      <AnalysisSettingsFields settings={settings} setSettings={setSettings} busy={busy} />
       <Button size="small" onClick={onExclusions} disabled={busy}>解析対象の除外設定</Button>
     </details>
     <details className="omitted">
@@ -296,6 +318,44 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
         {scope.omitted.map(({ path, reason }) => <p key={path}><code>{path}</code> · {reason}</p>)}
       </div>
     </details>
+  </section>;
+}
+
+const stageLabels: Record<AnalysisProgress['stage'], string> = {
+  exploring: '資料を探索して問題を生成しています',
+  extracting: '仕様を抽出しています',
+  combining: '仕様を統合しています',
+  generating: '問題を生成しています',
+  reviewing: '問題と根拠を検証しています',
+};
+
+function durationLabel(ms: number) {
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return (hours ? hours + '時間' : '') + (hours || minutes ? minutes + '分' : '') + seconds % 60 + '秒';
+}
+
+function AnalysisStatus({ progress, elapsedMs, cancelling, onCancel }: {
+  progress?: AnalysisProgress; elapsedMs?: number; cancelling: boolean; onCancel?: () => void;
+}) {
+  const extraction = progress?.extraction;
+  const completed = extraction ? extraction.analyzed + extraction.reused : 0;
+  const percent = extraction ? Math.floor(100 * completed / extraction.total) : 0;
+  const remaining = extraction?.estimatedRemainingMs;
+  return <section className="panel workspace-panel loading" role="status">
+    <CircularProgress size={22} aria-hidden="true" />
+    <div style={{ flex: 1, minWidth: 0 }}>
+      <h2>{cancelling ? '解析を中断しています' : progress ? stageLabels[progress.stage] : '資料を解析しています'}</h2>
+      {!extraction && elapsedMs !== undefined && <p>経過 {durationLabel(elapsedMs)}</p>}
+      {extraction && <>
+        <p>仕様抽出 {completed} / {extraction.total}件（{percent}%）</p>
+        <LinearProgress variant="determinate" value={percent} aria-label="仕様抽出の進捗" sx={{ my: 1, borderRadius: 2 }} />
+        <p>新規解析 {extraction.analyzed} / {extraction.toAnalyze}件 ・ キャッシュ再利用 {extraction.reused}件</p>
+        <p>経過 {durationLabel(elapsedMs ?? 0)} ・ 仕様抽出の推定残り {remaining === undefined ? '計算中' : durationLabel(remaining)}</p>
+      </>}
+      {onCancel && <Button sx={{ mt: 2 }} variant="outlined" disabled={cancelling} onClick={onCancel}>解析を中断</Button>}
+    </div>
   </section>;
 }
 
@@ -320,6 +380,7 @@ export function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
         if (value.pendingRegistration) value = await api<AnalysisRegistration>(path, 'POST', {});
         if (!alive) return;
         setAnalysis(value);
+        setError('');
         if (value.state === 'running') timer = window.setTimeout(read, 1300);
       } catch (problem) {
         if (alive) setError(errorMessage(problem));
@@ -340,6 +401,16 @@ export function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
     finally { setBusy(false); }
   }
 
+  async function cancel() {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api<AnalysisRegistration>('/analyses/' + id + '/cancel', 'POST', {});
+      setAnalysis(result);
+    } catch (problem) { setError(errorMessage(problem)); }
+    finally { setBusy(false); }
+  }
+
   async function retry() {
     setBusy(true);
     setError('');
@@ -350,9 +421,17 @@ export function AnalysisRegistrationPanel({ id, repoId, go, onBack, onRetry }: {
     finally { setBusy(false); }
   }
 
-  if (error && (!analysis || analysis.state === 'running')) return <ErrorNotice message={error} />;
-  if (!analysis || analysis.state === 'running') return <section className="panel workspace-panel loading" role="status">
-    <CircularProgress size={22} /><div><h2>資料を解析しています</h2><p>検証を通ったクイズを自動で登録します。</p></div>
+  if (!analysis || analysis.state === 'running') return <>
+    <AnalysisStatus progress={analysis?.progress} elapsedMs={analysis?.elapsedMs} cancelling={busy || Boolean(analysis?.cancelling)} onCancel={analysis?.cancelling === undefined ? undefined : cancel} />
+    <ErrorNotice message={error} />
+  </>;
+  if (analysis.state === 'cancelled') return <section className="panel workspace-panel">
+    <h2>解析を中断しました</h2>
+    <div className="button-row">
+      <Button variant="contained" onClick={retry} disabled={busy}>同じ資料で再開</Button>
+      <Button variant="outlined" onClick={onBack}>解析の開始画面に戻る</Button>
+    </div>
+    <ErrorNotice message={error} />
   </section>;
   if (analysis.state === 'failed') return <section className="panel workspace-panel">
     <h2>解析を完了できませんでした</h2><ErrorNotice message={analysis.error} />
@@ -401,8 +480,10 @@ function SpecificationChecks({ id, go }: { id: string; go: Navigate }) {
     <div className="workspace-heading"><div><h2>仕様チェック</h2>
       <p>{coverage?.title}{coverage?.baseCommit && '差分Quest · ' + coverage.baseCommit.slice(0, 10) + ' → '}{analysis.commit.slice(0, 10)}</p>
     </div><Tone tone={checks.length ? 'amber' : 'neutral'}>確認候補 {checks.length}件</Tone></div>
+    {coverage && !coverage.baseCommit && <p className="muted">{coverage.mode === 'normal' ? '簡易解析 · 探索した範囲で確認' : '精密解析'}</p>}
     {coverage?.options && <p className="muted">指定 {coverage.options.count}問 · {coverage.options.level} · {coverage.options.angles.join('、') || '観点おまかせ'}
       {coverage.options.note && ' · ' + coverage.options.note}</p>}
+    {coverage?.options?.quick && <p className="muted">一部の資料から生成 · 対象外の解析単位 {coverage.cache?.skipped ?? 0}件</p>}
     {coverage?.cache && <p className="muted">資料解析（分割単位）　再利用 {coverage.cache.reused}件 / 新規解析 {coverage.cache.analyzed}件</p>}
     {coverage?.options && (analysis.result?.questions.length ?? 0) < coverage.options.count &&
       <Alert severity="info">指定数のうち、出題条件と根拠の検証を通った問題のみ登録しました。{analysis.result?.omitted?.questions ?? 0}問が検証で除外されました。</Alert>}

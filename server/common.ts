@@ -32,10 +32,12 @@ export interface CommandOptions {
   input?: string | Buffer;
   timeout?: number;
   maxBytes?: number;
+  signal?: AbortSignal;
 }
 
 export async function run(binary: string, args: string[], { cwd, env = process.env, input,
-  timeout = 30000, maxBytes = 1024 * 1024 }: CommandOptions = {}): Promise<Buffer> {
+  timeout = 30000, maxBytes = 1024 * 1024, signal }: CommandOptions = {}): Promise<Buffer> {
+  signal?.throwIfAborted();
   return await new Promise<Buffer>((resolve, reject) => {
     const group = process.platform !== 'win32';
     const child = spawn(binary, args, { cwd, env, detached: group, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -54,7 +56,13 @@ export async function run(binary: string, args: string[], { cwd, env = process.e
         }
       }
     };
+    const abort = () => end('aborted');
+    signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => end('timeout'), timeout);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    };
     child.stdin.on('error', () => {});
     child.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length;
@@ -65,11 +73,11 @@ export async function run(binary: string, args: string[], { cwd, env = process.e
       if (stderr.length < 8192) stderr += chunk.toString('utf8').slice(0, 8192 - stderr.length);
     });
     child.on('error', (error) => {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      cleanup();
       if (failure) reject(failure);
       else if (code !== 0) reject(Object.assign(new Error(`${basename(binary)} exited with ${code}`), { stderr, code }));
       else resolve(Buffer.concat(buffers));

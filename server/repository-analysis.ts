@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { questInstruction } from './quest-options.js';
-import type { AnalysisCoverage } from '../shared/contracts.js';
+import type { AnalysisCoverage, AnalysisProgress, QuestOptions } from '../shared/contracts.js';
 import { findingKinds, diagramLanguages } from '../shared/contracts.js';
 import type { AnalysisResult, AnalysisSettings, SelectedSource } from '../shared/contracts.js';
 import { codexJson, externalQuestionInstruction, reviewExternalQuestions, validateAnalysis } from './analysis.js';
@@ -172,16 +172,51 @@ Excelの各行はシート名、行番号、セル値の配列です。` : '';
   return { byId, diff, instruction, mapPrompt, units };
 }
 
+function selectUnits<Unit extends { key: string; batch: { input?: SelectedSource['input'] }[] }>(
+  work: Unit[], options: QuestOptions | undefined, has: (key: string) => boolean,
+) {
+  if (!options?.quick || work.length <= options.count) return work;
+  const groups = new Map<string, Unit[]>();
+  for (const unit of work) {
+    const id = unit.batch[0].input?.id ?? '';
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(unit);
+  }
+  // Give each source a turn, spreading picks across its file order.
+  const selected: Unit[] = [];
+  const limit = Math.max(options.count, groups.size);
+  const queues = Array.from(groups.values(), group => {
+    const cached = options.refresh ? [] : group.filter(unit => has(unit.key));
+    const preferred = cached.length ? cached : group;
+    const picks = Math.min(preferred.length, limit);
+    const queue = Array.from({ length: picks }, (_, i) => preferred[Math.floor((i + 0.5) * preferred.length / picks)]);
+    if (queue.length < limit) {
+      const picked = new Set(queue);
+      queue.push(...group.filter(unit => !picked.has(unit)).slice(0, limit - queue.length));
+    }
+    return queue;
+  });
+  for (let round = 0; selected.length < limit; round++) {
+    for (const queue of queues) {
+      if (queue[round]) selected.push(queue[round]);
+      if (selected.length === limit) break;
+    }
+  }
+  return selected;
+}
+
 // The preview never calls Codex or writes cache entries. A file needs work if any
 // of its passages is in a missing batch, even if its other batches are cached.
-export function previewCache(sources: SelectedSource[], settings: AnalysisSettings, has: (key: string) => boolean) {
+export function previewCache(sources: SelectedSource[], settings: AnalysisSettings, has: (key: string) => boolean, options?: QuestOptions) {
   const { units, byId } = prepareAnalysis(sources, settings);
   const files = new Set<string>();
   const missing = new Set<string>();
   const seen = new Set<string>();
   let reused = 0;
   let analyzed = 0;
-  for (const { batch, key } of units()) {
+  const work = Array.from(units());
+  const selected = selectUnits(work, options, has);
+  for (const { batch, key } of selected) {
     const hit = seen.has(key) || has(key);
     if (hit) reused++;
     else analyzed++;
@@ -192,11 +227,12 @@ export function previewCache(sources: SelectedSource[], settings: AnalysisSettin
       if (!hit) missing.add(id);
     }
   }
-  return { reused, analyzed, files: files.size, missing: missing.size };
+  return { reused, analyzed, files: files.size, missing: missing.size,
+    ...(options?.quick && { skipped: work.length - selected.length }) };
 }
 
 export async function generateRepositoryAnalysis(sources: SelectedSource[], settings: AnalysisSettings, ask = codexJson,
-  coverage?: AnalysisCoverage, cache?: Cache): Promise<AnalysisResult> {
+  coverage?: AnalysisCoverage, cache?: Cache, report?: (progress: AnalysisProgress) => void, signal?: AbortSignal): Promise<AnalysisResult> {
   const options = coverage?.options;
   const constraints = questInstruction(options);
   const count = options?.count ?? 5;
@@ -204,37 +240,67 @@ export async function generateRepositoryAnalysis(sources: SelectedSource[], sett
   let combined: ReturnType<typeof readObservations> = [];
   const stats = { reused: 0, analyzed: 0 };
   if (coverage?.inputs) coverage.cache = stats;
-  for (const { batch, key, local } of units()) {
-    const cached = !options?.refresh && cache?.read(key);
-    const raw = cached || await ask(mapSchema,mapPrompt,{passages:local},settings);
+  const allUnits = Array.from(units());
+  const cachedResults = new Map<string, unknown>();
+  if (!options?.refresh && cache) {
+    for (const key of new Set(allUnits.map(unit => unit.key))) {
+      const cached = cache.read(key);
+      if (cached) cachedResults.set(key, cached);
+    }
+  }
+  const work = selectUnits(allUnits, options, key => cachedResults.has(key));
+  if (options?.quick && coverage?.cache) coverage.cache.skipped = allUnits.length - work.length;
+  const missing = new Set(work.filter(unit => !cachedResults.has(unit.key)).map(unit => unit.key));
+  const toAnalyze = cache && !options?.refresh ? missing.size : work.length;
+  let analysisMs = 0;
+  const extraction = () => {
+    const remaining = toAnalyze - stats.analyzed;
+    const estimatedRemainingMs = remaining === 0 ? 0 : stats.analyzed
+      ? Math.round(analysisMs / stats.analyzed * remaining)
+      : undefined;
+    return { total: work.length, toAnalyze, ...stats, estimatedRemainingMs };
+  };
+  report?.({ stage: 'extracting', extraction: extraction() });
+  for (const { batch, key, local } of work) {
+    signal?.throwIfAborted();
+    const cached = cachedResults.get(key);
+    const startedAt = performance.now();
+    const raw = cached || await ask(mapSchema, mapPrompt, { passages: local }, settings, signal);
+    signal?.throwIfAborted();
     const ids = new Map(local.map((p,i) => [p.id,batch[i].id]));
     const observations = readObservations(raw, new Set(ids.keys()), 12);
     if (cached) stats.reused++;
     else {
+      analysisMs += performance.now() - startedAt;
       stats.analyzed++;
       cache?.write(key,{observations});
+      if (cache && !options?.refresh) cachedResults.set(key, { observations });
     }
     for (const item of observations) combined.push({...item,evidenceIds:item.evidenceIds.map(id => ids.get(id)!)});
+    report?.({ stage: 'extracting', extraction: extraction() });
   }
   let groups = batches(combined);
+  if (groups.length > 1) report?.({ stage: 'combining', extraction: extraction() });
   while (groups.length > 1) {
     const reduced: typeof combined = [];
     for (const group of groups) {
       const raw = await ask(mapSchema, instruction + `
-機能別の観察を照合し、重複を統合して主要機能と共通ルールを observations に最大6件まとめてください。利用者の操作と観測できる結果、重要な相違と例外の根拠を引き継いでください。`, { observations: group }, settings);
+機能別の観察を照合し、重複を統合して主要機能と共通ルールを observations に最大6件まとめてください。利用者の操作と観測できる結果、重要な相違と例外の根拠を引き継いでください。`, { observations: group }, settings, signal);
       reduced.push(...readObservations(raw, new Set(group.flatMap(({ evidenceIds }) => evidenceIds)), 6));
     }
     combined = reduced;
     groups = batches(combined);
   }
   if (!combined.length) return { findings: [], questions: [] };
+  report?.({ stage: 'generating', extraction: extraction() });
   const raw = fields(await ask(finalSchema, instruction + `
 ここにある機能別の観察をすべて照合し、コア機能、共通条件、例外、文書と実装の矛盾を findings に最大${Math.max(10,count)}件まとめてください。
 findings の id は一意で30文字以内です。主要な利用場面を幅広く理解できる4択を questions に最大${count}問作ってください。${constraints}
 ${externalQuestionInstruction}
 questions の analysisId は正答を直接裏付ける Documented または Implemented の項目IDです。矛盾や根拠不足が残る仕様からは出題しないでください。
+解説と確認候補の詳細は、利用者の操作・条件と画面や公開APIで確認できる結果を自然な日本語で説明してください。コード断片、内部識別子、ファイル名は本文に書かず、根拠IDで参照してください。
 正答を一つに限定してください。correctIndex は0始まりです。
-問題文は500文字以内、選択肢は各240文字以内、解説は1000文字以内です。図が根拠を理解するために有用な場合だけ Mermaid または PlantUML の diagram を含め、通常は null を指定してください。`, { observations: combined }, settings));
+問題文は500文字以内、選択肢は各240文字以内、解説は1000文字以内です。図が根拠を理解するために有用な場合だけ Mermaid または PlantUML の diagram を含め、通常は null を指定してください。`, { observations: combined }, settings, signal));
   const allowed = new Set(combined.flatMap(({ evidenceIds }) => evidenceIds));
   const findings = Array.isArray(raw.findings) ? raw.findings.map((value: unknown) => {
     const item = fields(value);
@@ -257,5 +323,6 @@ questions の analysisId は正答を直接裏付ける Documented または Imp
       validated.questions = eligible;
     }
   }
-  return reviewExternalQuestions(validated, settings, ask, combined, constraints);
+  if (validated.findings.length) report?.({ stage: 'reviewing', extraction: extraction() });
+  return reviewExternalQuestions(validated, settings, ask, combined, constraints, signal);
 }

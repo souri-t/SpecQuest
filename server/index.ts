@@ -8,7 +8,7 @@ import { readOptions } from './quest-options.js';
 import { collectInputs, projectSources, saveFile } from './project-sources.js';
 import { Store } from './store.js';
 import { Problem, requireThat, cleaned, fields } from './common.js';
-import { codexJson, generate, generateIssueDraft, readAnalysisSettings } from './analysis.js';
+import { codexJson, exploreQuest, generate, generateIssueDraft, readAnalysisSettings } from './analysis.js';
 import { generateRepositoryAnalysis, previewCache } from './repository-analysis.js';
 import { Issues } from './issues.js';
 import {
@@ -16,12 +16,12 @@ import {
   collectRepositorySources, repositoryAnalysisScope,
 } from './git.js';
 import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
-import type { AnalysisCoverage, AnalysisJob, AnalysisResult, AnalysisSettings, Repository, SelectedSource } from '../shared/contracts.js';
+import type { AnalysisCoverage, AnalysisJob, AnalysisProgress, AnalysisSettings, Repository, SelectedSource } from '../shared/contracts.js';
 import { readDiagram, renderPlantUml } from './diagram.js';
 
 interface AppOptions {
   dataDir: string;
-  generateAnalysis?: (sources: SelectedSource[], settings: AnalysisSettings) => Promise<AnalysisResult>;
+  generateAnalysis?: typeof generate;
   analyzeRepository?: typeof generateRepositoryAnalysis;
   draftIssue?: typeof generateIssueDraft;
   issueFetch?: typeof fetch;
@@ -36,6 +36,8 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
   const app = express();
   const refreshes = new Set<string>();
   let analyzing = false;
+  type ActiveJob = { controller: AbortController; startedAt: number; progress?: AnalysisProgress };
+  const jobs = new Map<string, ActiveJob>();
   let activeDiagramRenders = 0;
 
   app.disable('x-powered-by');
@@ -228,7 +230,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const settings = readAnalysisSettings(body.settings);
     const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, '');
     const query = store.db.prepare('SELECT 1 FROM observation_cache WHERE project=? AND key=?');
-    const counts = previewCache(sources, settings, key => Boolean(query.get(project, key)));
+    const counts = previewCache(sources, settings, key => Boolean(query.get(project, key)), readOptions(body.options));
     res.json({ ...counts, unreadable: coverage.unreadable.length });
   });
   app.post('/api/project-analyses', async (req, res) => {
@@ -240,9 +242,16 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     const settings = readAnalysisSettings(body.settings);
     const options = readOptions(body.options);
     const { sources, coverage } = await collectInputs(store, gitRoot, project, body.inputs, title);
+    coverage.mode = readMode(body.mode);
     coverage.options = options;
     res.status(202).json(startAnalysis(project, null, '', sources, settings, coverage));
   });
+
+  function readMode(mode: unknown) {
+    if (mode === undefined) return 'precise';
+    requireThat(mode === 'normal' || mode === 'precise', '解析方式を選択してください。');
+    return mode;
+  }
 
   function startAnalysis(project: string, repoId: string | null, commit: string, sources: SelectedSource[], settings: AnalysisSettings, coverage?: AnalysisCoverage): AnalysisJob {
     requireThat(!(repoId && store.archived(project,repoId)) && !coverage?.inputs?.some(input=>store.archived(project,input.id)),
@@ -259,9 +268,12 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     try {
       const id = randomUUID();
       store.createAnalysis(id, repoId, commit, fingerprint, sources, settings, coverage, project);
+      const job: ActiveJob = { controller: new AbortController(), startedAt: performance.now() };
+      jobs.set(id, job);
+      const { signal } = job.controller;
       void (async () => {
         try {
-          const cache = coverage?.inputs ? {
+          const cache = coverage?.inputs && coverage.mode !== 'normal' ? {
             read(key: string) {
               const row = store.db.prepare('SELECT observations FROM observation_cache WHERE project=? AND key=?').get(project,key);
               return row && JSON.parse(String(row.observations));
@@ -270,13 +282,24 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
               store.db.prepare('INSERT OR REPLACE INTO observation_cache VALUES (?,?,?)').run(project,key,JSON.stringify(data));
             },
           } : undefined;
-          const result = coverage ? { ...await analyzeRepository(sources, settings, codexJson, coverage, cache), coverage } : await generateAnalysis(sources, settings);
-          if (coverage) store.finishAndRegisterAnalysis(id, project, result);
+          const report = (update: AnalysisProgress) => { job.progress = update; };
+          const result = coverage?.mode === 'normal'
+            ? await exploreQuest(sources, settings, coverage.options, report, signal)
+            : coverage
+              ? await analyzeRepository(sources, settings, codexJson, coverage, cache, report, signal)
+              : await generateAnalysis(sources, settings, report, signal);
+          signal.throwIfAborted();
+          if (coverage) store.finishAndRegisterAnalysis(id, project, { ...result, coverage });
           else store.finishAnalysis(id, result);
         } catch (error) {
+          if (signal.aborted) {
+            store.cancelAnalysis(id);
+            return;
+          }
           if (!(error instanceof Problem)) console.error('Analysis failed', fields(error).name);
           store.finishAnalysis(id, null, error instanceof Problem ? error.message : '解析中にエラーが発生しました。');
         } finally {
+          jobs.delete(id);
           analyzing = false;
         }
       })();
@@ -298,6 +321,7 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     if (selections === undefined) {
       requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
       const { sources, coverage } = await collectRepositorySources(gitRoot, repo.id, commit, store.sourceExclusions(project), baseCommit);
+      coverage.mode = baseCommit ? 'precise' : readMode(req.body.mode);
       res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings, coverage));
       return;
     }
@@ -305,12 +329,32 @@ export function makeApp({ dataDir, generateAnalysis = generate, analyzeRepositor
     res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings));
   });
   app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id, projectId(req))));
-  app.get('/api/analyses/:id/registration', (req, res) => res.json(store.analysisRegistration(req.params.id, projectId(req))));
+  app.get('/api/analyses/:id/registration', (req, res) => {
+    const registration = store.analysisRegistration(req.params.id, projectId(req));
+    const job = jobs.get(registration.id);
+    res.json({
+      ...registration,
+      progress: job?.progress,
+      elapsedMs: job && Math.round(performance.now() - job.startedAt),
+      cancelling: job?.controller.signal.aborted,
+    });
+  });
+  app.post('/api/analyses/:id/cancel', (req, res) => {
+    const registration = store.analysisRegistration(req.params.id, projectId(req));
+    const job = jobs.get(registration.id);
+    if (registration.state === 'running' && job) {
+      job.controller.abort();
+      res.status(202).json({ ...registration, progress: job.progress, cancelling: true });
+      return;
+    }
+    res.json(registration);
+  });
   app.post('/api/analyses/:id/registration', (req, res) => res.json(store.registerExistingAnalysis(req.params.id, projectId(req))));
   app.post('/api/analyses/:id/retry', (req, res) => {
     const project = projectId(req);
     const input = store.analysisInput(req.params.id, project);
-    requireThat(input.state === 'failed' && req.body?.confirmed === true, '再送する資料を確認してください。');
+    requireThat((input.state === 'failed' || input.state === 'cancelled') && req.body?.confirmed === true, '再送する資料を確認してください。');
+    if (input.state === 'cancelled' && input.coverage?.options) input.coverage.options.refresh = false;
     res.status(202).json(startAnalysis(project, input.repoId, input.commitSha, input.sources, input.settings, input.coverage));
   });
   app.post('/api/analyses/:id/approve', (req, res) => res.json(store.approve(req.params.id, req.body, projectId(req))));

@@ -163,15 +163,25 @@ function DiscoveryDialog({ item, onClose, onSave, onSettings, onRefresh }: {
           <div className="dialog-fields">
             <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
             <h3>{question.prompt}</h3>
+            <section className="spec-explanation">
+              <h4>{item.checkId ? '確認が必要な点' : '資料に基づく外部仕様'}</h4>
+              <p>{item.checkId ? item.detail : question.explanation}</p>
+            </section>
+            {item.selected !== null && <section className="discovery-comparison">
+              <h4>{item.selected === question.correctIndex ? '回答の確認' : '自分の回答と資料の違い'}</h4>
+              <div className="answer-summary"><span>自分の回答</span>
+                <strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
+              {item.selected !== question.correctIndex && <div className="answer-summary"><span>資料の回答</span>
+                <strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div>}
+              {(item.recognition || item.detail || item.userEvidence) && <dl className="discovery-fields">
+                {item.recognition && <><dt>認識していた仕様</dt><dd>{item.recognition}</dd></>}
+                {item.detail && <><dt>コメント</dt><dd>{item.detail}</dd></>}
+                {item.userEvidence && <><dt>根拠・関連資料</dt><dd>{item.userEvidence}</dd></>}
+              </dl>}
+            </section>}
             {question.diagram && <DiagramFigure diagram={question.diagram} />}
-            {item.selected === null ? <p>{item.detail}</p> : <><div className="answer-summary"><span>自分の回答</span><strong>{letters[item.selected]}. {question.choices[item.selected]}</strong></div>
-            <div className="answer-summary"><span>資料の回答</span><strong>{letters[question.correctIndex]}. {question.choices[question.correctIndex]}</strong></div></>}
-            <Evidence evidence={question.evidence} commit={item.origin.commit} />
-            {!item.checkId && <dl className="discovery-fields">
-              <dt>認識していた仕様</dt><dd>{item.recognition || '入力なし'}</dd>
-              <dt>コメント</dt><dd>{item.detail || '入力なし'}</dd>
-              <dt>根拠・関連資料</dt><dd>{item.userEvidence || '入力なし'}</dd>
-            </dl>}
+            <h4 className="discovery-sources">根拠資料（{question.evidence.length}件）</h4>
+            <Evidence evidence={question.evidence} commit={item.origin.commit} collapseCode />
           </div>
           <div className="form-stack">
             <div className="button-row"><Button variant="outlined" type="button" disabled={busy}

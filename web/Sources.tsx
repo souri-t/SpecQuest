@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Checkbox, CircularProgress, TextField, MenuItem, Dialog, DialogTitle, DialogContent, DialogActions, Alert } from '@mui/material';
-import { angles, levels, defaultOptions } from '../shared/contracts';
-import type { CachePreview, AnalysisJob, Navigate, Project, ProjectSource, Branch, SourceSet, SourceChoice, FileVersion } from '../shared/contracts';
-import { AnalysisRegistrationPanel, RepositoryDialog } from './Repositories';
+import { angles, levels, defaultOptions, defaultAnalysisSettings } from '../shared/contracts';
+import type { CachePreview, AnalysisJob, AnalysisMode, Navigate, Project, ProjectSource, Branch, SourceSet, SourceChoice, FileVersion } from '../shared/contracts';
+import { AnalysisRegistrationPanel, AnalysisModeField, AnalysisSettingsFields, RepositoryDialog } from './Repositories';
 import { api, dateLabel, ErrorNotice, errorMessage, Heading, Icon, Tone } from './ui';
 
 type Library = { sets: SourceSet[]; trash: {id:string; name:string}[]; branches: Record<string,Branch[]> };
@@ -19,10 +19,13 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
   const [file, setFile] = useState<{source:ProjectSource; text:string; versions:FileVersion[]} | null>(null);
   const replace = useRef<ProjectSource | null>(null);
   const [adding, setAdding] = useState(false);
+  const [mode, setMode] = useState<AnalysisMode>('normal');
+  const [settings, setSettings] = useState(defaultAnalysisSettings);
   const [options,setOptions] = useState(defaultOptions);
   const [title, setTitle] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const [generationError, setGenerationError] = useState('');
   const [revision, reload] = useState(0);
   const picker = useRef<HTMLInputElement>(null);
   const alive = useRef(true);
@@ -39,6 +42,19 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
     }
     return () => { current = false; };
   }, [revision, analysisId]);
+
+  const running = history.find(job => job.state === 'running');
+  useEffect(() => {
+    if (analysisId || !running) return;
+    setGenerationError('');
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api<History[]>('/project-analyses')
+        .then(jobs => { if (active) { setHistory(jobs); setGenerationError(''); } })
+        .catch(e => { if (active) setGenerationError(errorMessage(e)); });
+    }, 3000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [analysisId, running]);
 
   async function upload(files: File[]) {
     const failures: string[] = [];
@@ -68,7 +84,11 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
   });
   const selected = rowsWithRefs.filter(s => !disabled.includes(s.id));
   const inputs = selected.map(({ id, version, branch, pin }) => ({ id, version, branch, pin }));
-  const previewKey = !analysisId && inputs.length && inputs.every(i => i.version) ? JSON.stringify(inputs) : '';
+  const previewOptions = options.quick
+    ? { ...defaultOptions, quick: true, count: options.count || 1, refresh: options.refresh }
+    : undefined;
+  const previewKey = mode === 'precise' && !analysisId && inputs.length && inputs.every(i => i.version)
+    ? JSON.stringify({ inputs, settings, options: previewOptions }) : '';
   const currentSet = library.sets.find(s => s.id === preset);
   function applySet(id:string) {
     setPreset(id);
@@ -116,17 +136,22 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
   const showJob = (id: string | null) => go('/sources' + (id ? '?analysis=' + id : ''));
   async function generate() {
     setBusy('資料を準備中…');
-    setError('');
+    setGenerationError('');
     try {
-      const job = await api<AnalysisJob>('/project-analyses', 'POST', { inputs, title, options, confirmed: true });
+      const generationOptions = mode === 'normal' ? { ...options, quick: false, refresh: false } : options;
+      const job = await api<AnalysisJob>('/project-analyses', 'POST', {
+        inputs, title, options: generationOptions, settings, mode, confirmed: true,
+      });
       if (alive.current) {
         applySet('');
         setTitle('');
         setOptions(old=>({...old,refresh:false}));
         showJob(job.id);
       }
-    } catch (e) { setError(errorMessage(e)); }
-    finally { setBusy(''); }
+    } catch (e) {
+      setGenerationError(errorMessage(e));
+      reload(n => n + 1);
+    } finally { setBusy(''); }
   }
 
   if (analysisId) return <div className="workspace-stack">
@@ -232,19 +257,34 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
           </div>
           <TextField label="追加指示（任意）" multiline maxRows={4} value={options.note} disabled={!!busy}
             slotProps={{htmlInput:{maxLength:600}}} onChange={e=>setOptions({...options,note:e.target.value})}/>
-          <label className="muted"><Checkbox disabled={!!busy} checked={options.refresh} onChange={(_,v)=>setOptions({...options,refresh:v})}/>キャッシュを使わず再解析</label>
+          <AnalysisModeField mode={mode} onChange={setMode} disabled={!!busy} />
+          <AnalysisSettingsFields settings={settings} setSettings={setSettings} busy={!!busy} />
+          {mode === 'precise' && <>
+            <div>
+              <label><Checkbox disabled={!!busy} checked={!!options.quick}
+                onChange={(_, quick) => setOptions({ ...options, quick })} />一部の資料で試す</label>
+              <p className="muted">出題数を目安に各情報源から抽出済みの資料を優先します。仕様チェックも選んだ範囲に限ります。</p>
+            </div>
+            <label className="muted"><Checkbox disabled={!!busy} checked={options.refresh} onChange={(_,v)=>setOptions({...options,refresh:v})}/>キャッシュを使わず再解析</label>
+          </>}
           <strong>選択中 {selected.length} / {sources?.length ?? 0}件</strong>
           {previewKey && <CacheEstimate key={previewKey} selection={previewKey} refresh={options.refresh} />}
-          <p className="muted">生成時に選択した資料や解析結果をCodexに送ります。全件再利用でも出題と検証は行います。</p>
-          <Button variant="contained" disabled={!!busy || !Number.isInteger(options.count) || options.count < 1 || options.count > 20 || !selected.length || selected.some(s => !s.version)}
-            onClick={generate}>{busy || 'Questを生成する'}</Button>
+          <p className="muted">生成時に選択した資料の内容をCodexに送ります。{mode === 'precise' && '全件再利用でも出題と検証は行います。'}</p>
+          {running ? <>
+            <Alert severity="info">「{running.title}」を解析中です。完了後に新しいQuestを生成できます。</Alert>
+            <Button variant="contained" onClick={() => showJob(running.id)}>解析中のQuestを開く</Button>
+          </> : <>
+            <ErrorNotice message={generationError} />
+            <Button variant="contained" disabled={!!busy || !Number.isInteger(options.count) || options.count < 1 || options.count > 20 || !selected.length || selected.some(s => !s.version)}
+              onClick={generate}>{busy || 'Questを生成する'}</Button>
+          </>}
           <Button onClick={() => go('/quest')}>Quest一覧を見る</Button>
         </section>
         {history.length > 0 && <section className="panel workspace-panel">
           <h2>生成履歴・仕様チェック</h2>
           {history.map(h => <button key={h.id} className="input-history" onClick={() => showJob(h.id)}>
             <span>{h.title}<small>{dateLabel(h.createdAt)} · 情報源 {h.count}件</small></span>
-            <Tone tone={h.state === 'failed' ? 'amber' : 'blue'}>{{ failed: '失敗', running: '解析中', succeeded: '完了' }[h.state]}</Tone>
+            <Tone tone={h.state === 'failed' ? 'amber' : 'blue'}>{{ failed: '失敗', running: '解析中', succeeded: '完了', cancelled: '中断' }[h.state]}</Tone>
           </button>)}
         </section>}
       </aside>
@@ -278,7 +318,7 @@ function CacheEstimate({ selection, refresh }: { selection: string; refresh: boo
     setError('');
     setCounts(undefined);
     const timer = window.setTimeout(() => {
-      api<CachePreview>('/project-analyses/preview', 'POST', { inputs: JSON.parse(selection) })
+      api<CachePreview>('/project-analyses/preview', 'POST', JSON.parse(selection))
         .then(value => { if (current) setCounts(value); })
         .catch(e => { if (current) setError(errorMessage(e)); });
     }, 350);
@@ -297,6 +337,7 @@ function CacheEstimate({ selection, refresh }: { selection: string; refresh: boo
         <span>解析が必要<b>{total - reused}件</b></span>
       </div>
       <p>資料を分割した解析単位で集計。対象{counts.files}ファイルのうち、{missing}ファイルに解析が必要です。</p>
+      {counts.skipped !== undefined && <p>一部の資料で試す設定で、全{total + counts.skipped}件のうち{total}件を使用します。</p>}
       {refresh && <p>再解析を指定中です。再利用可能な{counts.reused}件も解析します。</p>}
       {counts.unreadable > 0 && <p>読み取れない資料{counts.unreadable}件は対象外です。</p>}
     </>}

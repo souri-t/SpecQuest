@@ -4,12 +4,12 @@ import { cleaned, fields, includes, requireThat } from './common.js';
 
 export function readOptions(value: unknown): QuestOptions {
   if (value === undefined) return defaultOptions;
-  const { count, level, angles: focus, note, refresh } = fields(value);
+  const { count, level, angles: focus, note, refresh, quick } = fields(value);
   requireThat(typeof count === 'number' && Number.isInteger(count) && count >= 1 && count <= 20,
     '出題数は1〜20問の整数で指定してください。');
   requireThat(includes(levels, level) && Array.isArray(focus) && focus.length <= angles.length &&
     focus.every(a => includes(angles,a)), '難易度と観点を確認してください。');
-  return { count, level, angles: [...new Set<string>(focus)], note: cleaned(note ?? '', 600), refresh: refresh === true };
+  return { count, level, angles: [...new Set<string>(focus)], note: cleaned(note ?? '', 600), refresh: refresh === true, quick: quick === true };
 }
 
 export function questInstruction(options?: QuestOptions) {

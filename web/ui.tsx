@@ -78,7 +78,7 @@ export function Tone({ children, tone = 'blue' }: { children: ReactNode; tone?: 
   return <Chip size="small" label={children} className={'tone tone-' + tone} />;
 }
 
-export function Evidence({ evidence, commit }: { evidence: EvidenceRef[]; commit?: string | null }) {
+export function Evidence({ evidence, commit, collapseCode = false }: { evidence: EvidenceRef[]; commit?: string | null; collapseCode?: boolean }) {
   return <div className="evidence-list">
     {evidence.map((ref, i) => <figure className="evidence" key={ref.path + ':' + ref.start + ':' + i}>
       <figcaption><Icon name="source" size={16} /><span>{kindLabels[ref.kind]}</span>
@@ -87,7 +87,12 @@ export function Evidence({ evidence, commit }: { evidence: EvidenceRef[]; commit
         <span>{ref.path}</span>
         <span className="location">{ref.unit === 'page' ? 'ページ' : '行'} {ref.start}{ref.end !== ref.start ? '–' + ref.end : ''}</span>
       </figcaption>
-      <blockquote>{ref.quote}</blockquote>
+      {collapseCode && ref.kind === 'code' ? <details className="citation">
+        <summary>ソースコードを確認
+          <span className="sr-only">（{ref.path} {ref.start}{ref.unit === 'page' ? 'ページ' : '行目'}）</span>
+        </summary>
+        <pre><code>{ref.quote}</code></pre>
+      </details> : <blockquote>{ref.quote}</blockquote>}
     </figure>)}
     {commit && <div className="source-commit">{evidence.some(ref => ref.revision) ? '比較先' : 'コミット'} <code>{commit}</code></div>}
   </div>;
