@@ -41,7 +41,7 @@ export const causeLabels = {
 } satisfies Record<ResolutionCause, string>;
 export const findingLabels: Record<FindingKind, string> = { Documented: '文書上の仕様', Implemented: '実装上の挙動', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足' };
 export const findingTypeLabels: Record<DiscoveryFeedbackType, string> = {
-  RecognitionMismatch: '認識差異', Discomfort: '違和感', IncorrectAnswer: '不正解', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足',
+  RecognitionMismatch: '認識差異', Discomfort: '違和感', CorrectAnswer: '正解', IncorrectAnswer: '不正解', Discrepancy: '仕様と実装の不一致', Undetermined: '判断材料不足',
 };
 export const kindLabels: Record<SourceKind, string> = { document: '文書', code: 'コード', config: '設定' };
 export const letters = ['A', 'B', 'C', 'D'];

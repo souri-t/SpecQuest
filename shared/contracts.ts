@@ -1,6 +1,6 @@
 export const feedbackTypes = ['Recognized', 'NewAwareness', 'RecognitionMismatch', 'Discomfort'] as const;
 export type FeedbackType = typeof feedbackTypes[number];
-export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' | 'Discomfort'> | 'IncorrectAnswer' | 'Discrepancy' | 'Undetermined';
+export type DiscoveryFeedbackType = Extract<FeedbackType, 'RecognitionMismatch' | 'Discomfort'> | 'CorrectAnswer' | 'IncorrectAnswer' | 'Discrepancy' | 'Undetermined';
 
 export const statuses = ['Pending', 'Investigating', 'Resolved'] as const;
 export type DiscoveryStatus = typeof statuses[number];
@@ -284,6 +284,7 @@ export interface Discovery {
   checkId?: string | null;
   questionId: string;
   type: DiscoveryFeedbackType;
+  feedbackType: FeedbackType | null;
   status: DiscoveryStatus;
   priority: DiscoveryPriority | null;
   cause: ResolutionCause | null;

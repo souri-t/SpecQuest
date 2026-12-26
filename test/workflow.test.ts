@@ -634,16 +634,20 @@ test('optional comments are retained for all feedback types and can be reopened 
   assert.equal(store.sets(defaultProjectId)[0].completedSession, id);
   assert.equal(store.db.prepare('SELECT count(*) AS count FROM feedback').get()?.count, 5);
   const discoveries = store.discoveries(defaultProjectId);
-  assert.equal(discoveries.length, 3);
+  assert.equal(discoveries.length, 5);
+  const recognized = discoveries.filter(item => item.feedbackType === 'Recognized');
+  assert.equal(recognized.length, 2);
+  assert.ok(recognized.every(item => item.type === 'CorrectAnswer'));
   const incorrect = discoveries.find(({ type }) => type === 'IncorrectAnswer');
   assert.ok(incorrect);
+  assert.equal(incorrect.feedbackType, 'NewAwareness');
   assert.equal(incorrect.question.id, sampleQuestions[1].id);
-  store.db.prepare('DELETE FROM discoveries WHERE id = ?').run(incorrect.id);
+  store.db.prepare('DELETE FROM discoveries WHERE id IN (?, ?)').run(incorrect.id, recognized[0].id);
   for (let attempt = 0; attempt < 2; attempt++) {
     const reopened = makeApp({ dataDir });
     try {
       const recovered = reopened.store.discoveries(defaultProjectId);
-      assert.equal(recovered.length, 3);
+      assert.equal(recovered.length, 5);
       assert.equal(recovered.find(({ type }) => type === 'IncorrectAnswer')?.question.id, incorrect.question.id);
     } finally { reopened.store.db.close(); }
   }

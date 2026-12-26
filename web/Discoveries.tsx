@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, TextField, useMediaQuery } from '@mui/material';
-import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
+import { api, causeLabels, dateLabel, ErrorNotice, errorMessage, Evidence, feedbackOptions, findingTypeLabels, Heading, Icon, letters, statusLabels, Tone } from './ui';
 import { discoveryPriorities } from '../shared/contracts';
-import type { Discovery, DiscoveryFeedbackType, DiscoveryPriority, DiscoveryStatus, Navigate, ResolutionCause } from '../shared/contracts';
+import type { Discovery, DiscoveryFeedbackType, DiscoveryPriority, DiscoveryStatus, FeedbackType, Navigate, ResolutionCause } from '../shared/contracts';
 import { DiagramFigure } from './Diagrams';
 import { DiscoveryIssueDialog } from './Issues';
 
@@ -31,11 +31,26 @@ function groupItems(items: Discovery[], by: Group) {
   return Array.from(result);
 }
 
+function resultType(item: Discovery) {
+  if (item.selected === null) return item.type;
+  return item.selected === item.question.correctIndex ? 'CorrectAnswer' : 'IncorrectAnswer';
+}
+
+function ResultLabels({ item }: { item: Discovery }) {
+  const result = resultType(item);
+  const label = feedbackOptions.find(([key]) => key === item.feedbackType)?.[1];
+  return <>
+    <Tone tone={result === 'IncorrectAnswer' ? 'amber' : 'blue'}>{findingTypeLabels[result]}</Tone>
+    {item.selected !== null && <Tone tone={item.feedbackType === 'Discomfort' ? 'amber' : 'neutral'}>{label ?? '未選択'}</Tone>}
+  </>;
+}
+
 export function Discoveries({ go, itemId }: { go: Navigate; itemId: string | null }) {
   const [group, setGroup] = useState<Group>('none');
   const [revision, refresh] = useState(0);
   const [items, setItems] = useState<Discovery[] | null>(null);
   const [error, setError] = useState('');
+  const [feedback, setFeedback] = useState<FeedbackType | 'unset' | 'all'>('all');
   const [type, setType] = useState<DiscoveryFeedbackType | ''>('');
   const [status, setStatus] = useState<DiscoveryStatus | ''>('');
   const [priority, setPriority] = useState<PrioritySelection | 'all'>('all');
@@ -54,35 +69,42 @@ export function Discoveries({ go, itemId }: { go: Navigate; itemId: string | nul
     setDetail(null);
     if (itemId) go('/discoveries', true);
   }
-  const visible = (items ?? []).filter((item) => (!type || item.type === type) && (!status || item.status === status) &&
+  const visible = (items ?? []).filter((item) => (!type || resultType(item) === type) &&
+    (feedback === 'all' || (item.selected !== null && (item.feedbackType ?? 'unset') === feedback)) &&
+    (!status || item.status === status) &&
     (priority === 'all' || (item.priority ?? 'unset') === priority));
   if (sort === 'priority') {
     visible.sort((first, second) => priorityOrder.indexOf(first.priority) - priorityOrder.indexOf(second.priority));
   }
 
   return <>
-    <Heading title="Discovery Log" purpose="回答や仕様チェックで見つかった疑問を記録し、対応を追う" />
+    <Heading title="Discovery Log" purpose="回答結果と認識の状態を振り返り、仕様チェックの結果を確認する" />
     <ErrorNotice message={error} />
     {!items && !error && <CircularProgress size={25} aria-label="読み込み中" />}
     {items && <>
       <section className="metric-grid" aria-label="発見事項の件数">
         {([['認識差異', items.filter((item) => item.type === 'RecognitionMismatch').length, 'git'],
           ['違和感', items.filter((item) => item.type === 'Discomfort').length, 'light'],
-          ['不正解', items.filter((item) => item.type === 'IncorrectAnswer').length, 'log'],
+          ['不正解', items.filter((item) => resultType(item) === 'IncorrectAnswer').length, 'log'],
           ['解消済み', items.filter((item) => item.status === 'Resolved').length, 'check']] as const).map(([label, value, icon]) =>
           <div className="panel metric" key={label}><span className="tile-icon small"><Icon name={icon} size={19} /></span>
             <div><span>{label}</span><strong>{value}<small> 件</small></strong></div></div>)}
       </section>
       <section className="panel workspace-panel">
-        <div className="workspace-heading"><div><h2>発見事項</h2><p>{visible.length}件を表示</p></div>
+        <div className="workspace-heading"><div><h2>回答結果と仕様チェック</h2><p>{visible.length}件を表示</p></div>
           <TextField select label="グループ化" value={group} sx={{ maxWidth: 190 }}
             onChange={event => setGroup(event.target.value as Group)}>
             {Object.entries(groups).map(([id, label]) => <MenuItem key={id} value={id}>{label}</MenuItem>)}
           </TextField></div>
         <div className="revision-fields log-filters">
+          <TextField select label="認識の状態" value={feedback} onChange={event => setFeedback(event.target.value as typeof feedback)}>
+            <MenuItem value="all">すべて</MenuItem>
+            {feedbackOptions.map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
+            <MenuItem value="unset">未選択</MenuItem>
+          </TextField>
           <TextField select label="種別" value={type} onChange={(event) => setType(event.target.value as DiscoveryFeedbackType | '')}>
             <MenuItem value="">すべての種別</MenuItem>
-            {Object.entries(findingTypeLabels).map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
+            {Object.entries(findingTypeLabels).filter(([key]) => key !== 'RecognitionMismatch' && key !== 'Discomfort').map(([key, label]) => <MenuItem key={key} value={key}>{label}</MenuItem>)}
           </TextField>
           <TextField select label="対応状況" value={status} onChange={(event) => setStatus(event.target.value as DiscoveryStatus | '')}>
             <MenuItem value="">すべての対応状況</MenuItem>
@@ -100,14 +122,14 @@ export function Discoveries({ go, itemId }: { go: Navigate; itemId: string | nul
         </div>
         {!visible.length && <div className="empty-state inline-empty">
           <span className="tile-icon"><Icon name="log" size={25} /></span>
-          <h3>{items.length ? '条件に合う発見事項がありません' : '発見事項はまだありません'}</h3>
-          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questの振り返りや仕様チェックから発見事項を登録できます。'}</p>
+          <h3>{items.length ? '条件に合う記録がありません' : '記録はまだありません'}</h3>
+          <p>{items.length ? '絞り込みの条件を変えてください。' : 'Questに回答すると、ここに結果が表示されます。'}</p>
           {!items.length && <Button variant="outlined" onClick={() => go('/quest')}>Questを開く</Button>}
         </div>}
         <div key={group}>{groupItems(visible, group).map(([key, { label, rows }]) => {
           const contents = rows.map(item => <button type="button" className="log-row" onClick={() => setDetail(item)} key={item.id}>
           <div className="log-row-main"><div className="log-row-meta">
-            <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
+            <ResultLabels item={item} />
             <Tone tone={item.priority === 'High' ? 'amber' : 'neutral'}>優先度 {priorityLabels[item.priority ?? 'unset']}</Tone>
             {item.issueNumber && <Tone tone="green">Issue #{item.issueNumber}</Tone>}
             <span>{item.title}</span><span>{dateLabel(item.createdAt)}</span></div>
@@ -157,11 +179,11 @@ function DiscoveryDialog({ item, onClose, onSave, onSettings, onRefresh }: {
   return <><Dialog open onClose={() => !busy && onClose()} fullWidth fullScreen={fullScreen} maxWidth="lg"
     slotProps={{ paper: { className: 'discovery-detail-paper' } }} aria-labelledby="discovery-title">
     <form className="discovery-detail-form" onSubmit={save}>
-      <DialogTitle id="discovery-title">発見事項の詳細</DialogTitle>
+      <DialogTitle id="discovery-title">{item.checkId ? '仕様チェックの詳細' : '回答結果の詳細'}</DialogTitle>
       <DialogContent dividers>
         <div className="discovery-detail-grid">
           <div className="dialog-fields">
-            <Tone tone={item.type === 'Discomfort' ? 'amber' : 'blue'}>{findingTypeLabels[item.type]}</Tone>
+            <ResultLabels item={item} />
             <h3>{question.prompt}</h3>
             <section className="spec-explanation">
               <h4>{item.checkId ? '確認が必要な点' : '資料に基づく外部仕様'}</h4>

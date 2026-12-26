@@ -103,7 +103,7 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
     actionTaken.current = true;
     return api<Session>('/sessions/' + session.id + '/questions/' + question.id + '/' + stage, 'PUT', body)
       .then((value) => {
-        if (stage === 'feedback' && value.discoveries > session.discoveries) setDiscoverySaved(true);
+        if (stage === 'feedback') setDiscoverySaved(true);
         if (stage !== 'answer') {
           setChoice(null); setType(''); setRecognition(''); setComment(''); setEvidence('');
         }
@@ -119,13 +119,13 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
     </Heading>
     {discoverySaved && <Alert severity="success" className="discovery-saved"
       action={<Button color="inherit" size="small" onClick={() => go('/discoveries')}>台帳を開く</Button>}>
-      発見事項台帳に登録しました。
+      Discovery Logに振り返りを保存しました。
     </Alert>}
     {complete ? <section className="panel completion">
       <span className="tile-icon"><Icon name="check" size={27} /></span>
       <h2 tabIndex={-1} ref={rememberFocus}>{title}の確認が完了しました</h2>
       <p>{total - session.skipped}問の認識を確認しました。{session.skipped > 0 && <>スキップ {session.skipped}問。 </>}
-        発見事項 {session.discoveries}件。</p>
+        Discovery Logに記録した回答 {session.discoveries}件。</p>
       <div className="button-row"><Button variant="contained" onClick={() => go('/discoveries')}>Discovery Logを開く</Button>
         <Button variant="outlined" onClick={() => go('/quest')}>Quest一覧に戻る</Button></div>
     </section> : <div className="quest-layout">
@@ -179,9 +179,7 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
           }}>
             <fieldset>
               <legend className="feedback-title">自分の認識と比べてどうでしたか？</legend>
-              <p className="muted feedback-registration-note">{correct
-                ? '「認識と異なっている」「何か違う気がする」を保存すると、発見事項台帳に登録されます。'
-                : '振り返りを保存すると、この不正解が発見事項台帳に登録されます。'}</p>
+              <p className="muted feedback-registration-note">回答はDiscovery Logに記録済みです。保存すると認識の状態とコメントも反映されます。</p>
               <div className="feedback-options">
                 {feedbackOptions.map(([value, label, description]) => <label className={'feedback-option' + (type === value ? ' selected' : '')} key={value}>
                   <input type="radio" name="feedback" checked={type === value} onChange={() => setType(value)} disabled={busy} />
@@ -200,8 +198,7 @@ function ActiveQuest({ session, setSession, go }: { session: Session; setSession
             <ErrorNotice message={error} />
             <div className="quest-actions"><Button type="submit" variant="contained"
               disabled={!type || busy || (type === 'RecognitionMismatch' && !recognition.trim())}>
-              {(!correct || needsDetail) ? (position + 1 === total ? '発見事項を登録して完了' : '発見事項を登録して次へ')
-                : (position + 1 === total ? '保存して完了' : '保存して次の問題へ')}
+              {position + 1 === total ? '保存して完了' : '保存して次の問題へ'}
             </Button></div>
           </form>
         </>}

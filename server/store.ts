@@ -23,7 +23,7 @@ interface AnalysisInput {
 type AnalysisRow = Omit<Analysis, 'commit' | 'result'> & { commitSha: string; result: string | null };
 type SetRow = Omit<QuestSet, 'origin' | 'count'> & { origin: string; questions: string };
 type SessionRow = { setId: string; title: string; position: number; complete: number; origin: string; questions: string };
-type DiscoveryRow = Omit<Discovery, 'origin' | 'question'> & { origin: string; questions: string; finding: string | null };
+type DiscoveryRow = Omit<Discovery, 'origin' | 'question' | 'type'> & { origin: string; questions: string; finding: string | null };
 const discoveryPriorityColumn = "priority TEXT CHECK (priority IN ('High', 'Medium', 'Low'))";
 const discoveryTable = `(
   id TEXT PRIMARY KEY, sessionId TEXT, questionId TEXT NOT NULL,
@@ -33,7 +33,7 @@ const discoveryTable = `(
   CHECK ((sessionId IS NOT NULL AND checkId IS NULL AND finding IS NULL) OR
          (sessionId IS NULL AND checkId IS NOT NULL AND finding IS NOT NULL)),
   UNIQUE (sessionId, questionId), UNIQUE (checkId, questionId),
-  FOREIGN KEY (sessionId, questionId) REFERENCES feedback(sessionId, questionId)
+  FOREIGN KEY (sessionId, questionId) REFERENCES responses(sessionId, questionId)
 )`;
 type FeedbackRow = { type: FeedbackType; recognition: string; detail: string; evidence: string };
 const repositoryColumns = `(
@@ -144,7 +144,7 @@ export class Store {
       if (seeded.changes) this.db.prepare('INSERT INTO sessions (id, setId, startedAt) VALUES (?, ?, ?)')
         .run(sampleSessionId, sampleSetId, now());
       else this.addSampleDiagrams();
-      this.backfillIncorrectAnswers();
+      this.backfillAnswers();
     });
     this.migrateAnalyses();
     this.db.exec('CREATE INDEX IF NOT EXISTS analyses_project ON analyses(projectId, createdAt)');
@@ -209,14 +209,16 @@ export class Store {
 
   private migrateDiscoveries() {
     const columns = this.db.prepare('PRAGMA table_info(discoveries)').all();
-    if (columns.some(column => column.name === 'checkId')) return;
+    const hasChecks = columns.some(column => column.name === 'checkId');
+    if (hasChecks && this.db.prepare('PRAGMA foreign_key_list(discoveries)').all().some(key => key.table === 'responses')) return;
+    const checks = hasChecks ? 'checkId, finding' : 'NULL, NULL';
     const priority = columns.some(column => column.name === 'priority') ? 'priority' : 'NULL';
     this.db.exec('PRAGMA foreign_keys = OFF');
     try {
       this.transaction(() => {
         this.db.exec(`CREATE TABLE new_discoveries ${discoveryTable};
           INSERT INTO new_discoveries SELECT id, sessionId, questionId, status, cause, resolutionNote,
-            createdAt, updatedAt, ${priority}, NULL, NULL FROM discoveries;
+            createdAt, updatedAt, ${priority}, ${checks} FROM discoveries;
           DROP TABLE discoveries;
           ALTER TABLE new_discoveries RENAME TO discoveries;`);
         if (this.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Discovery migration violated foreign keys');
@@ -226,13 +228,11 @@ export class Store {
     }
   }
 
-  private backfillIncorrectAnswers() {
-    const missing = this.db.prepare(`SELECT feedback.sessionId, feedback.questionId, sessions.startedAt
-      FROM feedback JOIN responses USING (sessionId, questionId)
-      JOIN sessions ON sessions.id = feedback.sessionId JOIN quest_sets ON quest_sets.id = sessions.setId
-      JOIN json_each(quest_sets.questions) AS question ON json_extract(question.value, '$.id') = feedback.questionId
+  private backfillAnswers() {
+    const missing = this.db.prepare(`SELECT responses.sessionId, responses.questionId, sessions.startedAt
+      FROM responses JOIN sessions ON sessions.id = responses.sessionId
       LEFT JOIN discoveries USING (sessionId, questionId)
-      WHERE discoveries.id IS NULL AND responses.selected <> json_extract(question.value, '$.correctIndex')`)
+      WHERE discoveries.id IS NULL ORDER BY responses.rowid`)
       .all() as unknown as { sessionId: string; questionId: string; startedAt: string }[];
     for (const { sessionId, questionId, startedAt } of missing) this.addDiscovery(sessionId, questionId, startedAt);
   }
@@ -587,6 +587,7 @@ export class Store {
       }
       requireThat(!row.complete && questions[row.position]?.id === questionId, '現在の問題に回答してください。', 409);
       this.db.prepare('INSERT INTO responses VALUES (?, ?, ?)').run(id, questionId, selected);
+      this.addDiscovery(id, questionId);
       return this.session(id, projectId);
     });
   }
@@ -627,9 +628,6 @@ export class Store {
       requireThat(!row.complete && question?.id === questionId && response,
         '先に現在の問題に回答してください。', 409);
       this.db.prepare('INSERT INTO feedback VALUES (?, ?, ?, ?, ?, ?)').run(id, questionId, type, recognition, detail, evidence);
-      if (response.selected !== question.correctIndex || type === 'RecognitionMismatch' || type === 'Discomfort') {
-        this.addDiscovery(id, questionId);
-      }
       this.advanceSession(id, row.position, questions.length);
       return this.session(id, projectId);
     });
@@ -689,9 +687,8 @@ export class Store {
   private discoveryRows(id?: string) {
     return this.db.prepare(`SELECT discoveries.*, sessions.setId,
       publication.connectionId || ':' || publication.number AS issueKey, publication.number AS issueNumber,
-      CASE WHEN feedback.type IN ('RecognitionMismatch', 'Discomfort') THEN feedback.type ELSE 'IncorrectAnswer' END AS type,
-      feedback.recognition, feedback.detail,
-      feedback.evidence AS userEvidence, responses.selected, quest_sets.title, COALESCE(quest_sets.origin, CASE WHEN analyses.repoId IS NULL THEN
+      feedback.type AS feedbackType, COALESCE(feedback.recognition, '') AS recognition,
+      COALESCE(feedback.detail, '') AS detail, COALESCE(feedback.evidence, '') AS userEvidence, responses.selected, quest_sets.title, COALESCE(quest_sets.origin, CASE WHEN analyses.repoId IS NULL THEN
         json_object('kind','project','commit',NULL,'name','プロジェクト','inputs',json_extract(analyses.coverage,'$.inputs'))
         ELSE json_object('kind', 'git', 'url', repositories.url,
         'repoId', repositories.id, 'commit', analyses.commitSha) END) AS origin, quest_sets.questions
@@ -716,7 +713,9 @@ export class Store {
     }
     const question = parse<Question[]>(questions).find((item) => item.id === row.questionId);
     if (!question) throw missing('発見事項に対応する問題が見つかりません。');
-    return { ...row, origin: parse<QuestOrigin>(origin), question };
+    const type = row.feedbackType === 'RecognitionMismatch' || row.feedbackType === 'Discomfort'
+      ? row.feedbackType : row.selected === question.correctIndex ? 'CorrectAnswer' : 'IncorrectAnswer';
+    return { ...row, type, origin: parse<QuestOrigin>(origin), question };
   }
 }
 
