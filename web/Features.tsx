@@ -10,8 +10,8 @@ import {
   DialogContent,
   DialogActions,
 } from '@mui/material';
-import type { FeatureMapData, FeatureView, Navigate } from '../shared/contracts';
-import { api, dateLabel, Evidence, Heading, ErrorNotice, errorMessage } from './ui';
+import type { FeatureMapData, FeatureView, FeatureSourceScope, Navigate } from '../shared/contracts';
+import { api, dateLabel, Evidence, Heading, ErrorNotice, errorMessage, kindLabels } from './ui';
 
 const selectable = (f: FeatureView) => !f.excluded && f.status !== '削除候補';
 const rate = (f: FeatureView) => (f.answers ? Math.round((100 * f.correct) / f.answers) + '%' : '未学習');
@@ -26,6 +26,9 @@ export function Features({
 }) {
   const [data, setData] = useState<FeatureMapData>();
   const [error, setError] = useState('');
+  const [preview, setPreview] = useState<FeatureSourceScope[]>();
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState('');
   const [tick, reload] = useState(0);
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState('');
@@ -71,6 +74,12 @@ export function Features({
   }
   if (!data) return error ? <ErrorNotice message={error} /> : <LinearProgress />;
   const locked = !!data.progress || busy;
+  async function checkScope() {
+    setPreviewBusy(true); setPreviewError(''); setPreview(undefined);
+    try { setPreview(await api<FeatureSourceScope[]>('/features/scope')); }
+    catch (error) { setPreviewError(errorMessage(error)); }
+    finally { setPreviewBusy(false); }
+  }
   const items = data.items.filter((f) =>
     [f.name, f.category, f.description, ...f.facts.map((v) => v.spec)]
       .join(' ')
@@ -136,6 +145,28 @@ export function Features({
             </div>
           ))}
         </details>
+        <div className="button-row">
+          <Button size="small" onClick={checkScope} disabled={locked || previewBusy}>{previewBusy ? '対象確認中…' : '解析範囲を確認（AI未使用）'}</Button>
+        </div>
+        <ErrorNotice message={previewError} />
+        {preview && <details open><summary>現在の機能マップ候補（最大16件）</summary>
+          <p className="muted">抽出候補と対象外の理由です。Gitの文書フォルダ・優先ファイル・除外設定を見直すにはプロジェクトの解析対象設定を開いてください。</p>
+          {preview.map(({input, selected, omittedCount, omitted}) => <div key={input.id}>
+            <h3>{input.name} · {input.version.slice(0,10)}</h3>
+            <p>候補 {selected.length} 件 / 対象外 {omittedCount} 件</p>
+            {selected.map(file => <p key={file.path}><code>{file.path}</code> · {kindLabels[file.kind]}</p>)}
+            <details><summary>対象外と理由（{omitted.length}/{omittedCount} 件）</summary>
+              {omitted.map(file => <p key={file.path}><code>{file.path}</code> · {file.reason}</p>)}
+            </details>
+          </div>)}
+        </details>}
+        {data.scope && <details><summary>前回の抽出範囲</summary>
+          {data.scope.map(({input, selected, omittedCount}) => <div key={input.id}>
+            <strong>{input.name} · {input.version.slice(0,10)}</strong>
+            <p>対象外 {omittedCount} 件</p>
+            {selected.map(file => <p key={file.path}><code>{file.path}</code> · {kindLabels[file.kind]}</p>)}
+          </div>)}
+        </details>}
         <div className="button-row">
           <label>
             <Checkbox

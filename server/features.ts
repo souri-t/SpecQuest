@@ -17,7 +17,7 @@ type Entry = Feature & {
   hidden?: string[];
   assigned?: string[];
 };
-type State = Pick<FeatureMapData, 'revision' | 'auto' | 'updated' | 'cache'> & {
+type State = Pick<FeatureMapData, 'revision' | 'auto' | 'updated' | 'cache' | 'scope'> & {
   stamp?: string;
   items: Entry[];
 };
@@ -47,6 +47,7 @@ const instruction = `機能マップを作成してください。入力はす�
 メニュー、ナビゲーション、ルート、目次、見出しの抜粋から、利用者がどの機能を選べるかを俯瞰してください。
 日本語で主要な画面や操作を最大20件、各機能につき代表的な根拠のpassage IDを1つだけ返します。細かな条件・例外や内部実装は解析しません。
 categoryはメニュー等の大分類、nameは機能名（各80文字以内）、descriptionは目的、specは抜粋から直接分かる操作をそれぞれ短い一文で。relatedは明確な時のみ関連機能名を返します。
+filesのkindがdocumentなら文書の記述、code/configなら実装・設定から確認できる挙動として区別します。文書と実装が食い違う場合、同じ正しい仕様として断定せず、各根拠を区別してください。
 knownと同じ機能なら名前を合わせます。抜粋にない挙動は推測せず、コードを転記しないでください。`;
 type Fact = Pick<Feature, 'category' | 'name' | 'related' | 'description'> & FeatureFact;
 function label(raw: unknown, max = 80) {
@@ -190,13 +191,13 @@ export class FeatureMaps {
     const inputs = (await projectSources(this.store, this.root, project)).filter(
       (i) => i.kind === 'git' || !excluded(i.name),
     );
-    return { inputs, stamp: hash([rules, inputs]) };
+    return { inputs, stamp: hash([rules, this.store.documentFolders(project), this.store.featurePaths(project), inputs]) };
   }
   async extract(project: string, force: boolean, progress: (s: string) => void, signal: AbortSignal) {
     const state = this.read(project);
     const { inputs, stamp } = await this.snapshot(project);
     progress('メニュー・画面構成・目次を選択中');
-    const {sources,unreadable}=await overviewSources(this.store,this.root,project,inputs,signal);
+    const {sources,unreadable,scope}=await overviewSources(this.store,this.root,project,inputs,signal);
     const cache = { reused: 0, analyzed: 0, unreadable };
     const all: Fact[] = [];
     const missing = new Map<SelectedSource, { key: string; facts: Fact[] }>();
@@ -226,7 +227,7 @@ export class FeatureMaps {
       signal.throwIfAborted();
       progress(`メニュー・見出しから主要機能を抽出中（抜粋 ${missing.size}件・再利用 ${cache.reused}件）`);
       const batch=passages.map(({id,source,text})=>({id,file:source.id,text}));
-      const files=[...missing.keys()].map(({id,path,input})=>({id,path,input:input!.name}));
+      const files=[...missing.keys()].map(({id,path,input,kind})=>({id,path,input:input!.name,kind}));
       const { features } = fields(
         await this.ask(
           schema,
@@ -271,7 +272,7 @@ export class FeatureMaps {
     for (const { key, facts } of missing.values()) write.run(project, key, JSON.stringify(facts));
     cache.analyzed = missing.size;
     reconcile(state, all);
-    this.save(project, { ...state, cache, stamp, updated: new Date().toISOString() });
+    this.save(project, { ...state, cache, scope, stamp, updated: new Date().toISOString() });
   }
 }
 

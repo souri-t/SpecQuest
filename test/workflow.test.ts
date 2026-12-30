@@ -267,7 +267,7 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   const exclusionPath = '/projects/' + defaultProjectId + '/source-exclusions';
   assert.deepEqual((await request<Branches>(path + '/branches')).branches, [{ name: 'main', commit }]);
   assert.equal((await request<CommitEntry[]>(path + '/history?commit=' + commit))[0].commit, commit);
-  assert.deepEqual(await request(exclusionPath), { rules: defaultExclusions });
+  assert.deepEqual(await request(exclusionPath), { rules: defaultExclusions, documentFolders: [], featurePaths: [] });
   const defaultTree = await request<SourceTree>(path + '/tree?commit=' + commit);
   assert.deepEqual(defaultTree.omitted.filter(({ reason }) => reason === '解析対象の除外設定に一致').map(({ path }) => path),
     ['.gitignore', 'package-lock.json', 'src/package-lock.json']);
@@ -277,10 +277,10 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
     'docs/spec.md', 'generated/client.js', 'package-lock.json', 'src/cancel.js', 'src/package-lock.json', 'test/example.js']);
   assert.deepEqual(tree.omitted.map((item) => item.path), ['.env', 'docs/linked.md']);
   const rules = ['.gitignore', 'package-lock.json', '*.PDF', 'src/cancel.js', 'generated/'];
-  assert.deepEqual(await request(exclusionPath), { rules: [] });
-  assert.deepEqual(await request(exclusionPath, 'PUT', { rules: [...rules, 'package-lock.json'] }), { rules });
+  assert.deepEqual(await request(exclusionPath), { rules: [], documentFolders: [], featurePaths: [] });
+  assert.deepEqual(await request(exclusionPath, 'PUT', { rules: [...rules, 'package-lock.json'] }), { rules, documentFolders: [], featurePaths: [] });
   await request(exclusionPath, 'PUT', { rules: ['../spec.md'] }, 400);
-  assert.deepEqual(await request(exclusionPath), { rules });
+  assert.deepEqual(await request(exclusionPath), { rules, documentFolders: [], featurePaths: [] });
   const filteredTree = await request<SourceTree>(path + '/tree?commit=' + commit);
   assert.deepEqual(await request('/repositories/' + privateRepo.id + '/tree?commit=' + commit), filteredTree);
   assert.deepEqual(filteredTree.included.map((item) => item.path), ['docs/guide.docx', 'docs/spec.md', 'test/example.js']);
@@ -513,7 +513,7 @@ test('HTTPS Git, document extraction, analysis approval and immutable discovery 
   assert.equal((await request<Discovery[]>(scoped('/discoveries'))).length, 0);
   assert.equal((await request<Discovery[]>('/discoveries')).filter(d => d.checkId === diff.id).length, 1);
   const otherExclusions = '/projects/' + project.id + '/source-exclusions';
-  assert.deepEqual(await request(otherExclusions), { rules: defaultExclusions });
+  assert.deepEqual(await request(otherExclusions), { rules: defaultExclusions, documentFolders: [], featurePaths: [] });
   const secondRegistration = await request<Repository>(scoped('/repositories'), 'POST', { url: target.base + '/public.git' }, 201);
   const otherTree = scoped('/repositories/' + secondRegistration.id + '/tree?commit=' + commit);
   assert.deepEqual(await request(otherTree), defaultTree);

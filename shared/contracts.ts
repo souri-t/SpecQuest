@@ -357,6 +357,12 @@ export interface FeatureView extends Feature {
   correct: number;
   discoveries: { id: string; title: string }[];
 }
+export interface FeatureSourceScope {
+  input: ProjectSource;
+  selected: { path: string; kind: SourceKind }[];
+  omittedCount: number;
+  omitted: SourceTree['omitted'];
+}
 export interface FeatureMapData {
   revision: number;
   items: FeatureView[];
@@ -367,6 +373,7 @@ export interface FeatureMapData {
   error?: string;
   inputs: ProjectSource[];
   cache?: { analyzed: number; reused: number; unreadable: number };
+  scope?: FeatureSourceScope[];
 }
 
 export interface LiveSummary {

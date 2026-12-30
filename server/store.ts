@@ -129,6 +129,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS issue_connections (
         repoId TEXT PRIMARY KEY REFERENCES repositories(id), config TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS project_document_folders (
+        projectId TEXT PRIMARY KEY REFERENCES projects(id), folders TEXT NOT NULL, priorityPaths TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS project_source_exclusions (
         projectId TEXT PRIMARY KEY REFERENCES projects(id), rules TEXT NOT NULL
       );
@@ -380,6 +383,22 @@ export class Store {
   saveSourceExclusions(projectId: string, rules: string[]) {
     this.db.prepare(`INSERT INTO project_source_exclusions (projectId, rules) VALUES (?, ?)
       ON CONFLICT(projectId) DO UPDATE SET rules = excluded.rules`).run(projectId, JSON.stringify(rules));
+  }
+
+  documentFolders(projectId: string): string[] {
+    const row = this.db.prepare('SELECT folders FROM project_document_folders WHERE projectId = ?').get(projectId);
+    return typeof row?.folders === 'string' ? parse<string[]>(row.folders) : [];
+  }
+
+  featurePaths(projectId: string): string[] {
+    const row = this.db.prepare('SELECT priorityPaths FROM project_document_folders WHERE projectId = ?').get(projectId);
+    return typeof row?.priorityPaths === 'string' ? parse<string[]>(row.priorityPaths) : [];
+  }
+
+  saveDocumentFolders(projectId: string, folders: string[], featurePaths: string[]) {
+    this.db.prepare(`INSERT INTO project_document_folders VALUES (?, ?, ?)
+      ON CONFLICT(projectId) DO UPDATE SET folders = excluded.folders, priorityPaths = excluded.priorityPaths`)
+      .run(projectId, JSON.stringify(folders), JSON.stringify(featurePaths));
   }
 
   issueConnection(repoId: string): IssueConnection | null {

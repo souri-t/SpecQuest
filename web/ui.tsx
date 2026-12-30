@@ -81,7 +81,7 @@ export function Tone({ children, tone = 'blue' }: { children: ReactNode; tone?: 
 export function Evidence({ evidence, commit, collapseCode = false }: { evidence: EvidenceRef[]; commit?: string | null; collapseCode?: boolean }) {
   return <div className="evidence-list">
     {evidence.map((ref, i) => <figure className="evidence" key={ref.path + ':' + ref.start + ':' + i}>
-      <figcaption><Icon name="source" size={16} /><span>{kindLabels[ref.kind]}</span>
+      <figcaption><Icon name="source" size={16} /><span>{ref.kind === 'document' ? '文書の記述' : ref.kind === 'code' ? '実装から確認した挙動' : '設定から確認した挙動'}</span>
         {ref.input && <span>{ref.input.kind === 'git' ? ref.input.name : 'ファイル'} · <code>{ref.input.version.slice(0, 10)}</code></span>}
         {ref.revision && <code>{{ before: '変更前', after: '変更後', context: '共通' }[ref.revision.side]} · {ref.revision.commit.slice(0, 10)}</code>}
         <span>{ref.path}</span>

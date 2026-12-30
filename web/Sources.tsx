@@ -273,7 +273,7 @@ export function Sources({ project, go, analysisId }: { project: Project; go: Nav
         {!!library.trash.length && <details className="omitted"><summary>ゴミ箱（{library.trash.length}件）</summary>
           {library.trash.map(s=><div key={s.id}>{s.name} <Button disabled={!!busy} onClick={()=>change(s.id,'restore')}>復元</Button></div>)}
         </details>}
-        <p className="source-hint">PDF・Word（.docx）・Excel（.xlsx）・Markdown・UTF-8テキストなど。各8 MiBまで複数選択できます。追加時はローカルで読み取ります。</p>
+        <p className="source-hint">PDF・Word（.docx）・Excel（.xlsx）・Markdown・HTML・UTF-8テキストなど。各8 MiBまで複数選択できます。追加時はローカルで読み取ります。</p>
       </section>
       <aside className="workspace-stack">
         <section className="panel workspace-panel generation">

@@ -15,7 +15,7 @@ const customExclusionReason = '解析対象の除外設定に一致';
 const excludedFolders = new Set(['.git', 'node_modules', 'vendor', 'dist', 'build', 'target', 'bin', 'obj', '.next', '.venv', '__pycache__', 'coverage', '.terraform']);
 const formats: [SourceKind, RegExp][] = [
   ['document', /\.(md|markdown|mdx|txt|rst|adoc|pdf|docx|puml|plantuml|mmd|mermaid)$/i],
-  ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|razor|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|rc|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb)$/i],
+  ['code', /\.(tsx?|jsx?|mts|cts|mjs|cjs|vue|svelte|razor|py|rb|php|go|rs|java|kt|kts|cs|fs|vb|c|cpp|rc|cc|cxx|h|hpp|swift|scala|sql|sh|bash|zsh|ps1|dart|lua|exs?|clj|groovy|html|css|scss|less|erl|hrl|r|pl|hs|ipynb|htm)$/i],
   ['config', /\.(jsonc?|ya?ml|toml|ini|xml|properties|tf|proto|graphql|gql|conf|csproj|fsproj|vbproj)$/i],
 ];
 type GitCredentials = { username: string; token: string };
@@ -31,19 +31,52 @@ export function normalizeUrl(value: unknown) {
   return url.href;
 }
 
-export function classify(path: string): SourceKind | null {
+const sensitiveName = /^\.env(?:\.|$)|^(id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$)|\.npmrc$|\.netrc$)|\.(?:pem|key|p12|pfx|jks|kdbx)$/i;
+
+function protectedPathReason(path: string) {
   const parts = path.toLowerCase().split('/');
-  const name = parts.at(-1) ?? '';
-  if (parts.slice(0, -1).some((part) => excludedFolders.has(part))) return null;
-  if (/^\.env(?:\.|$)|^(id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$)|\.npmrc$|\.netrc$)|\.(?:pem|key|p12|pfx|jks|kdbx)$/i.test(name)) return null;
+  if (parts.slice(0, -1).some(part => excludedFolders.has(part))) return '生成物・依存関係などの対象外フォルダ';
+  if (sensitiveName.test(parts.at(-1) ?? '')) return '機密情報を含む可能性のあるファイル';
+  return null;
+}
+
+export function classify(path: string, documentFolders: readonly string[] = []): SourceKind | null {
+  if (protectedPathReason(path)) return null;
+  const name = path.split('/').at(-1) ?? '';
   if (/^(readme|license|changelog|contributing)$/i.test(name)) return 'document';
-  if (isHtmlHelp(path)) return 'document';
+  if (isHtmlHelp(path, documentFolders)) return 'document';
   if (/^(dockerfile(?:\..+)?|containerfile|makefile|gemfile|procfile|\.gitignore|\.editorconfig)$/i.test(name)) return 'config';
   return formats.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
 }
 
-export function isHtmlHelp(path: string) {
-  return /(?:^|\/)(?:help|docs?|manuals?|documentation)\//i.test(path) && /\.html?$/i.test(path);
+export function isHtmlHelp(path: string, documentFolders: readonly string[] = []) {
+  return /\.html?$/i.test(path) && (
+    /(?:^|\/)(?:help|htmlhelp|docs?|manuals?|documentation|specifications?|specs?)\//i.test(path) ||
+    documentFolders.some(folder => path.startsWith(folder))
+  );
+}
+
+// Root-relative folder prefixes only. They never override secret, size, link or exclusion checks.
+export function readDocumentFolders(value: unknown): string[] {
+  requireThat(Array.isArray(value) && value.length <= 100, '文書フォルダは100件まで指定できます。');
+  const folders = value.map((raw: unknown) => {
+    requireThat(typeof raw === 'string' && raw.length <= 1024, '文書フォルダを確認してください。');
+    const path = cleaned(raw, 1024).replace(/\/$/, '');
+    requireThat(path && !/[\\*?\[\]\x00-\x1f\x7f]/.test(path) &&
+      path.split('/').every(part => part && part !== '.' && part !== '..'), 'リポジトリのルートから文書フォルダを指定してください。');
+    return path + '/';
+  });
+  return [...new Set(folders)];
+}
+
+export function readFeaturePaths(value: unknown): string[] {
+  requireThat(Array.isArray(value) && value.length <= 8, '優先ファイルは8件まで指定できます。');
+  const paths = value.map((raw: unknown) => {
+    const path = cleaned(raw, 1024);
+    requireThat(!path.endsWith('/'), '優先ファイルはファイルまでのパスを指定してください。');
+    return readDocumentFolders([path])[0].slice(0,-1);
+  });
+  return [...new Set(paths)];
 }
 
 export function readSourceExclusions(value: unknown): string[] {
@@ -149,7 +182,7 @@ async function verifyCommit(root: string, repoId: string, commit: unknown): Prom
   }
 }
 
-export async function listTree(root: string, repoId: string, requestedCommit: unknown, rules: readonly string[]): Promise<GitTree> {
+export async function listTree(root: string, repoId: string, requestedCommit: unknown, rules: readonly string[], documentFolders: readonly string[] = []): Promise<GitTree> {
   const commit = await verifyCommit(root, repoId, requestedCommit);
   let output;
   try {
@@ -166,13 +199,13 @@ export async function listTree(root: string, repoId: string, requestedCommit: un
     const [mode, type, blob, size] = row.slice(0, tab).trim().split(/\s+/);
     const path = row.slice(tab + 1);
     const excluded = isExcluded(path);
-    const kind = excluded ? null : classify(path);
+    const kind = excluded ? null : classify(path, documentFolders);
     if (type === 'blob' && /^100(?:644|755)$/.test(mode) && kind && Number(size) <= fileLimit && !path.includes('\uFFFD')) {
       included.push({ path, kind, size: Number(size), blob });
       continue;
     }
     const reason = mode === '120000' ? 'シンボリックリンク' : type === 'commit' ? 'サブモジュール'
-      : Number(size) > fileLimit ? oversizedReason : excluded ? customExclusionReason : '対象外の形式またはパス';
+      : Number(size) > fileLimit ? oversizedReason : excluded ? customExclusionReason : protectedPathReason(path) ?? '未対応のファイル形式またはパス';
     omitted.push({ path, reason });
   }
   return { included, omitted };
@@ -199,20 +232,40 @@ export async function extractSource(file: Pick<SourceFile, 'path' | 'kind'>, buf
         env, input: buffer, maxBytes: fileLimit, timeout: 12000,
       })
       : buffer;
-    let decoded: string;
-    try {
-      decoded = new TextDecoder('utf-8', { fatal: true }).decode(text);
-    } catch (error) {
-      if (!/\.rc$/i.test(file.path)) throw error;
-      decoded = new TextDecoder('shift_jis', { fatal: true }).decode(text);
-    }
+    const decoded = decodeText(file.path, text);
     const content = normalizeText(decoded);
-    requireThat(content.trim() && !content.includes('\0'), 'UTF-8のテキストを読み取れません。', 422);
+    requireThat(content.trim() && !content.includes('\0'), '有効なテキストを読み取れません。', 422);
     requireThat(!/^version https:\/\/git-lfs\.github\.com\/spec\/v1\n/.test(content), 'Git LFSで管理されたファイルは対象外です。', 422);
     return { path: file.path, kind: file.kind, unit: 'line', values: content.split('\n'), digest };
   } catch (error) {
     if (error instanceof Problem) throw error;
-    throw new Problem(422, 'テキストを抽出できません。この形式ではUTF-8テキスト、テキスト付きPDF、Word（.docx）、Excel（.xlsx）を読み取れます。');
+    throw new Problem(422, 'テキストを抽出できません。UTF-8テキスト、対応する文字コード指定のHTML、テキスト付きPDF、Word（.docx）、Excel（.xlsx）を読み取れます。');
+  }
+}
+
+// Keep the original decoded text and line numbering for exact citations.
+function decodeText(path: string, text: Buffer) {
+  const decode = (encoding: string) => new TextDecoder(encoding, { fatal: true }).decode(text);
+  if (/\.html?$/i.test(path)) {
+    if (text.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) return decode('utf-8');
+    // Only inspect declarations in actual meta tags near the beginning of the HTML.
+    const head = text.subarray(0, 4096).toString('latin1').replace(/<!--[\s\S]*?-->/g, '');
+    const tags = head.match(/<meta\b[^>]*>/gi) ?? [];
+    const label = tags.map(tag => /\bcharset\s*=\s*["']?([a-z0-9_.-]+)/i.exec(tag)?.[1]).find(Boolean)?.toLowerCase();
+    if (label) {
+      const encodings: Record<string, string> = {
+        'utf-8': 'utf-8', utf8: 'utf-8', 'shift_jis': 'shift_jis', 'shift-jis': 'shift_jis',
+        sjis: 'shift_jis', 'windows-31j': 'shift_jis', cp932: 'shift_jis',
+        'euc-jp': 'euc-jp', 'iso-2022-jp': 'iso-2022-jp',
+      };
+      requireThat(Object.hasOwn(encodings, label), 'HTMLの文字コード指定が未対応です。', 422);
+      return decode(encodings[label]);
+    }
+  }
+  try { return decode('utf-8'); }
+  catch (error) {
+    if (!/\.rc$/i.test(path)) throw error;
+    return decode('shift_jis');
   }
 }
 
@@ -232,8 +285,8 @@ function isTestPath(path: string) {
     (dotnetProject.test(name) && /(?:^|[._-])(?:tests?|unittests|integrationtests|testproject)\./i.test(name));
 }
 
-export async function automaticTree(root: string, repoId: string, commit: unknown, rules: readonly string[]) {
-  const { included, omitted } = await listTree(root, repoId, commit, []);
+export async function automaticTree(root: string, repoId: string, commit: unknown, rules: readonly string[], documentFolders: readonly string[] = []) {
+  const { included, omitted } = await listTree(root, repoId, commit, [], documentFolders);
   const projectFolders = new Map<string, boolean>();
   for (const file of included) {
     if (!dotnetProject.test(file.path)) continue;
@@ -268,11 +321,11 @@ export async function automaticTree(root: string, repoId: string, commit: unknow
   return { included: sources, omitted: excluded };
 }
 
-async function comparisonTree(root: string, repoId: string, commit: unknown, rules: readonly string[], base?: unknown) {
-  const target = await automaticTree(root, repoId, commit, rules);
+async function comparisonTree(root: string, repoId: string, commit: unknown, rules: readonly string[], base?: unknown, documentFolders: readonly string[] = []) {
+  const target = await automaticTree(root, repoId, commit, rules, documentFolders);
   if (base === undefined) return target;
   requireThat(base !== commit, '比較元と比較先に異なるコミットを選んでください。');
-  const before = await automaticTree(root, repoId, base, rules);
+  const before = await automaticTree(root, repoId, base, rules, documentFolders);
   const previous = new Map(before.included.map(file => [file.path, file]));
   // A path excluded on either side must not appear as an addition or deletion.
   const excluded = new Set([...before.omitted, ...target.omitted].map(file => file.path));
@@ -292,16 +345,16 @@ async function comparisonTree(root: string, repoId: string, commit: unknown, rul
   return { included, omitted };
 }
 
-export async function repositoryAnalysisScope(root: string, repoId: string, commit: unknown, rules: readonly string[], base?: unknown): Promise<RepositoryAnalysisScope> {
-  const { included, omitted } = await comparisonTree(root, repoId, commit, rules, base);
+export async function repositoryAnalysisScope(root: string, repoId: string, commit: unknown, rules: readonly string[], base?: unknown, documentFolders: readonly string[] = []): Promise<RepositoryAnalysisScope> {
+  const { included, omitted } = await comparisonTree(root, repoId, commit, rules, base, documentFolders);
   return { included: included.map(({ path, kind, size, change }) => ({ path, kind, size, change })), omitted,
     testFiles: omitted.filter(({ reason }) => reason === testReason).length };
 }
 
-export async function collectRepositorySources(root: string, repoId: string, commit: string, rules: readonly string[], baseCommit?: string) {
-  const { included, omitted } = await comparisonTree(root, repoId, commit, rules, baseCommit);
+export async function collectRepositorySources(root: string, repoId: string, commit: string, rules: readonly string[], baseCommit?: string, documentFolders: readonly string[] = []) {
+  const { included, omitted } = await comparisonTree(root, repoId, commit, rules, baseCommit, documentFolders);
   const sources: SelectedSource[] = [];
-  const unreadable = omitted.filter(({ path, reason }) => reason === oversizedReason && classify(path));
+  const unreadable = omitted.filter(({ path, reason }) => reason === oversizedReason && classify(path, documentFolders));
   const oversizedFiles = unreadable.length;
   for (const file of included) {
     try {
@@ -325,9 +378,9 @@ export async function collectRepositorySources(root: string, repoId: string, com
   return { sources, coverage };
 }
 
-export async function selectSources(root: string, repoId: string, commit: unknown, selections: unknown, rules: readonly string[]): Promise<Preview> {
+export async function selectSources(root: string, repoId: string, commit: unknown, selections: unknown, rules: readonly string[], documentFolders: readonly string[] = []): Promise<Preview> {
   requireThat(Array.isArray(selections) && selections.length > 0, '解析するファイルを1件以上選択してください。');
-  const { included } = await listTree(root, repoId, commit, rules);
+  const { included } = await listTree(root, repoId, commit, rules, documentFolders);
   const files = new Map(included.map((file) => [file.path, file]));
   const unique = new Set<string>();
   const sources: SelectedSource[] = [];
