@@ -7,7 +7,7 @@ export async function saveFile(store: Store, project: string, filename: unknown,
   const path = cleaned(filename, 255);
   requireThat(path && !/[\\/\u0000-\u001f]/.test(path), 'ファイル名を確認してください。');
   requireThat(Buffer.isBuffer(buffer) && buffer.length > 0, '空のファイルは登録できません。');
-  const kind = classify(path.replace(/\.(xlsx|csv)$/i, '.txt'));
+  const kind = classify(path.replace(/\.(xlsx|csv|html?)$/i, '.txt'));
   requireThat(kind, '対応していない形式、または対象外のファイルです。', 422);
   const source = await extractSource({ path, kind }, buffer);
   const file = { ...source, id: '', start: 1, end: source.values.length, total: source.values.length };
@@ -56,7 +56,7 @@ export async function collectInputs(store: Store, root: string, project: string,
     if (input.kind === 'file') {
       append(store.upload(project, input.id));
     } else {
-      const repo = await collectRepositorySources(root, input.id, input.version, rules);
+      const repo = await collectRepositorySources(root, input.id, input.version, rules, undefined, store.documentFolders(project));
       repo.sources.forEach(append);
       coverage.testFiles += repo.coverage.testFiles;
       coverage.excludedFiles += repo.coverage.excludedFiles;

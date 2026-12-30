@@ -1,4 +1,5 @@
 import { FeatureMaps } from './features.js';
+import { overviewSources } from './feature-overview.js';
 import { LiveQuests } from './live.js';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
@@ -14,7 +15,7 @@ import { codexJson, exploreQuest, generate, generateIssueDraft, readAnalysisSett
 import { generateRepositoryAnalysis, previewCache } from './repository-analysis.js';
 import { Issues } from './issues.js';
 import {
-  normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources, readSourceExclusions, requireIncludedSources,
+  normalizeUrl, refreshRepository, listBranches, listHistory, listTree, selectSources, readSourceExclusions, readDocumentFolders, readFeaturePaths, requireIncludedSources,
   collectRepositorySources, repositoryAnalysisScope,
 } from './git.js';
 import { defaultAnalysisSettings, defaultProjectId } from '../shared/contracts.js';
@@ -86,14 +87,19 @@ export function makeApp({ dataDir, featureAsk, liveAsk, generateAnalysis = gener
 
   app.get('/api/projects/:id/source-exclusions', (req, res) => {
     const project = store.project(req.params.id);
-    res.json({ rules: store.sourceExclusions(project.id) });
+    res.json({ rules: store.sourceExclusions(project.id), documentFolders: store.documentFolders(project.id), featurePaths: store.featurePaths(project.id) });
   });
   app.put('/api/projects/:id/source-exclusions', (req, res) => {
     const project = store.project(req.params.id);
     const rules = readSourceExclusions(req.body?.rules);
-    store.saveSourceExclusions(project.id, rules);
+    const documentFolders = req.body?.documentFolders === undefined ? store.documentFolders(project.id) : readDocumentFolders(req.body.documentFolders);
+    const featurePaths = req.body?.featurePaths === undefined ? store.featurePaths(project.id) : readFeaturePaths(req.body.featurePaths);
+    store.transaction(() => {
+      store.saveSourceExclusions(project.id, rules);
+      store.saveDocumentFolders(project.id, documentFolders, featurePaths);
+    });
     scheduleMap(project.id);
-    res.json({ rules });
+    res.json({ rules, documentFolders, featurePaths });
   });
 
   function projectId(req: Pick<Request, 'query'>) {
@@ -149,20 +155,20 @@ export function makeApp({ dataDir, featureAsk, liveAsk, generateAnalysis = gener
   app.get('/api/repositories/:id/tree', async (req, res) => {
     const project = projectId(req);
     const repo = store.repository(req.params.id, project);
-    const { included, omitted } = await listTree(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project));
+    const { included, omitted } = await listTree(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project), store.documentFolders(project));
     res.json({ included: included.map(({ blob: _blob, ...file }) => file), omitted });
   });
   app.post('/api/repositories/:id/preview', async (req, res) => {
     const project = projectId(req);
     const repo = store.repository(req.params.id, project);
-    const preview = await selectSources(gitRoot, repo.id, req.body?.commit, req.body?.selections, store.sourceExclusions(project));
+    const preview = await selectSources(gitRoot, repo.id, req.body?.commit, req.body?.selections, store.sourceExclusions(project), store.documentFolders(project));
     requireIncludedSources(preview.sources, store.sourceExclusions(project));
     res.json(preview);
   });
   app.get('/api/repositories/:id/analysis-scope', async (req, res) => {
     const project = projectId(req);
     const repo = store.repository(req.params.id, project);
-    res.json(await repositoryAnalysisScope(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project), req.query.baseCommit));
+    res.json(await repositoryAnalysisScope(gitRoot, repo.id, req.query.commit, store.sourceExclusions(project), req.query.baseCommit, store.documentFolders(project)));
   });
   app.get('/api/repositories/:id/analyses', (req, res) => {
     const repo = repositoryFrom(req);
@@ -220,6 +226,15 @@ export function makeApp({ dataDir, featureAsk, liveAsk, generateAnalysis = gener
     const state=maps.read(project);
     res.json({...state,inputs,stale:stamp!==state.stamp,items:maps.views(project,state),
       progress:mapJobs.get(project)?.progress,error:mapErrors.get(project)});
+  });
+  app.get('/api/features/scope', async (req,res) => {
+    const project = projectId(req);
+    const { inputs, stamp } = await maps.snapshot(project);
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    const { scope } = await overviewSources(store, gitRoot, project, inputs, controller.signal);
+    requireThat((await maps.snapshot(project)).stamp === stamp, '情報源が変更されました。再確認してください。', 409);
+    res.json(scope);
   });
   app.post('/api/features', (req,res)=>{
     const project=projectId(req);
@@ -398,12 +413,12 @@ export function makeApp({ dataDir, featureAsk, liveAsk, generateAnalysis = gener
     const analysisSettings = readAnalysisSettings(settings);
     if (selections === undefined) {
       requireThat(!analyzing, '別の解析が実行中です。完了してからお試しください。', 409);
-      const { sources, coverage } = await collectRepositorySources(gitRoot, repo.id, commit, store.sourceExclusions(project), baseCommit);
+      const { sources, coverage } = await collectRepositorySources(gitRoot, repo.id, commit, store.sourceExclusions(project), baseCommit, store.documentFolders(project));
       coverage.mode = baseCommit ? 'precise' : readMode(req.body.mode);
       res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings, coverage));
       return;
     }
-    const { sources } = await selectSources(gitRoot, repo.id, commit, selections, store.sourceExclusions(project));
+    const { sources } = await selectSources(gitRoot, repo.id, commit, selections, store.sourceExclusions(project), store.documentFolders(project));
     res.status(202).json(startAnalysis(project, repo.id, commit, sources, analysisSettings));
   });
   app.get('/api/analyses/:id', (req, res) => res.json(store.analysis(req.params.id, projectId(req))));

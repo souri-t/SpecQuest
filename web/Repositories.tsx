@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Button, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
   LinearProgress, MenuItem, TextField } from '@mui/material';
-import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, Tone } from './ui';
+import { api, dateLabel, ErrorNotice, errorMessage, Evidence, findingLabels, Heading, Icon, Tone, kindLabels } from './ui';
 import { RepositoryIssueSettings } from './Issues';
 import { SourceExclusionsDialog } from './SourceExclusions';
 import { analysisModels, defaultAnalysisSettings, reasoningLabels } from '../shared/contracts';
@@ -318,14 +318,16 @@ function RepositoryAnalysisStart({ baseCommit, scope, commit, base, selectAnalys
     <details className="omitted">
       <summary>解析設定</summary>
       <AnalysisSettingsFields settings={settings} setSettings={setSettings} busy={busy} />
-      <Button size="small" onClick={onExclusions} disabled={busy}>解析対象の除外設定</Button>
+      <Button size="small" onClick={onExclusions} disabled={busy}>解析対象・文書フォルダ設定</Button>
     </details>
     <details className="omitted">
-      <summary>対象ファイルの内訳（テスト {scope.testFiles} 件を除外）</summary>
+      <summary>対象 {scope.included.length} 件・除外 {scope.omitted.length} 件（テスト {scope.testFiles} 件）</summary>
       <div className="repository-analysis-file-list">
-        {[...changes, ...scope.included.filter(f => !f.change)].map(({ path, change }) => <p key={path}>{change ? labels[change] + ' · ' : baseCommit ? '共通 · ' : ''}<code>{path}</code></p>)}
+        {[...changes, ...scope.included.filter(f => !f.change)].map(({ path, change, kind }) => <p key={path}>{change ? labels[change] + ' · ' : baseCommit ? '共通 · ' : ''}<code>{path}</code> · {kindLabels[kind]}</p>)}
+        <h3>対象外</h3>
         {scope.omitted.map(({ path, reason }) => <p key={path}><code>{path}</code> · {reason}</p>)}
       </div>
+      <Button size="small" onClick={onExclusions} disabled={busy}>対象を見直す</Button>
     </details>
   </section>;
 }

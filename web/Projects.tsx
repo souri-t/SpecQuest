@@ -30,7 +30,7 @@ export function Projects({ projects, onOpen, onSave }: ProjectsProps) {
         <p><Icon name="git" size={16} />リポジトリ {project.repositoryCount}件　ファイル {project.fileCount}件</p>
         <div className="button-row">
           <Button variant="outlined" onClick={() => onOpen(project.id)}>開く</Button>
-          <Button onClick={() => setExclusionsProject(project)}>除外設定</Button>
+          <Button onClick={() => setExclusionsProject(project)}>解析対象設定</Button>
           <Button onClick={() => setEditing(project)} aria-label={project.name + ' の名前を変更'}>名前を変更</Button>
         </div>
       </article>)}

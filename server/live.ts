@@ -149,7 +149,7 @@ export class LiveQuests {
     const scope = hash([inputs, sources.map((s) => [s.id, s.input?.id, s.path, s.digest, s.kind])]);
     const state: State = {
       revision: 0,
-      rulesHash: hash(this.store.sourceExclusions(project)),
+      rulesHash: this.sourceSettingsHash(project),
       settings,
       options: { ...options, count: 1 },
       goal,
@@ -271,10 +271,15 @@ export class LiveQuests {
       });
   }
 
+  private sourceSettingsHash(project: string) {
+    const rules = this.store.sourceExclusions(project);
+    const folders = this.store.documentFolders(project);
+    return hash(folders.length ? [rules, folders] : rules);
+  }
+
   private async changed(q: Quest) {
     const uploads = this.store.uploads(q.project);
-    const rules = this.store.sourceExclusions(q.project);
-    if (hash(rules) !== q.state.rulesHash) return true;
+    if (this.sourceSettingsHash(q.project) !== q.state.rulesHash) return true;
     for (const input of q.inputs) {
       if (this.store.archived(q.project, input.id)) return true;
       if (input.kind === 'file') {
